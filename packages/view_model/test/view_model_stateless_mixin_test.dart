@@ -190,6 +190,98 @@ void main() {
       },
     );
 
+    testWidgets('a cached instance can leave the tree and return',
+        (tester) async {
+      ViewModel.reset();
+      addTearDown(ViewModel.reset);
+      var created = 0;
+      var disposed = 0;
+      final cached = _ReplacementCounter(
+        spec: ViewModelSpec<_ReplacementCounterViewModel>(
+          builder: () => _ReplacementCounterViewModel(
+            generation: ++created,
+            onDisposed: () => disposed++,
+          ),
+        ),
+        revision: 0,
+      );
+      Widget app(Widget body) => MaterialApp(home: Scaffold(body: body));
+
+      // The first mount keeps the binding that was used before it.
+      expect(cached.vm.generation, 1);
+      await tester.pumpWidget(app(cached));
+      expect(find.text('Generation: 1'), findsOneWidget);
+      await tester.tap(find.text('Increment'));
+      await tester.pump();
+      expect(find.text('Count: 1'), findsOneWidget);
+
+      await tester.pumpWidget(app(const SizedBox.shrink()));
+      expect(disposed, 1);
+
+      // The second mount gets its own Element, binding and ViewModel.
+      await tester.pumpWidget(app(cached));
+      expect(tester.takeException(), isNull);
+      expect(find.text('Generation: 2'), findsOneWidget);
+      expect(find.text('Count: 0'), findsOneWidget);
+      await tester.tap(find.text('Increment'));
+      await tester.pump();
+      expect(find.text('Count: 1'), findsOneWidget);
+      await tester.pumpWidget(app(const SizedBox.shrink()));
+      expect(disposed, 2);
+
+      // It can also return into an Element that another instance created. It
+      // then uses the binding of that Element, not its own disposed one.
+      await tester.pumpWidget(
+        app(_ReplacementCounter(spec: cached.spec, revision: 1)),
+      );
+      expect(find.text('Revision: 1'), findsOneWidget);
+      await tester.tap(find.text('Increment'));
+      await tester.pump();
+      await tester.pumpWidget(app(cached));
+      expect(tester.takeException(), isNull);
+      expect(find.text('Revision: 0'), findsOneWidget);
+      expect(find.text('Generation: 3'), findsOneWidget);
+      expect(find.text('Count: 1'), findsOneWidget);
+
+      await tester.pumpWidget(app(const SizedBox.shrink()));
+      expect(disposed, 3);
+    });
+
+    testWidgets('a cached instance can move to another parent in one frame',
+        (tester) async {
+      ViewModel.reset();
+      addTearDown(ViewModel.reset);
+      var created = 0;
+      var disposed = 0;
+      final cached = _ReplacementCounter(
+        spec: ViewModelSpec<_ReplacementCounterViewModel>(
+          builder: () => _ReplacementCounterViewModel(
+            generation: ++created,
+            onDisposed: () => disposed++,
+          ),
+        ),
+        revision: 0,
+      );
+      Widget app(Widget body) => MaterialApp(home: Scaffold(body: body));
+      await tester.pumpWidget(app(cached));
+
+      // Flutter mounts the new Element before it unmounts the old one.
+      await tester.pumpWidget(app(Center(child: cached)));
+      expect(tester.takeException(), isNull);
+      expect(find.text('Generation: 2'), findsOneWidget);
+      expect(disposed, 1);
+
+      // The old Element is gone, and the widget still refers to the new one.
+      expect(cached.vm.generation, 2);
+      await tester.tap(find.text('Increment'));
+      await tester.pump();
+      expect(find.text('Count: 1'), findsOneWidget);
+      expect(created, 2);
+
+      await tester.pumpWidget(app(const SizedBox.shrink()));
+      expect(disposed, 2);
+    });
+
     testWidgets('rebuilds when ViewModel state changes', (tester) async {
       await tester.pumpWidget(
         MaterialApp(home: CounterStatelessWidget()),

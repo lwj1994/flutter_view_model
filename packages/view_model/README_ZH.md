@@ -25,7 +25,8 @@ ViewModel 是受管理的功能模块，可以是服务、仓库、协调器，�
 推荐在业务包中接入可选的 `view_model_lint` 原生 analyzer 插件（Dart 3.13 /
 Flutter 3.47+），检查潜在依赖循环、缓存 VM、`aliveForever` 缺 key、非受管构造、
 在 `build` 或 getter 中注册监听、通过构造参数传递 VM、无 key 的实例身份冲突、
-用 `watch` 喂给选择器、未 dispose 的 binding，以及没有声明为全局或 static 变量的 spec。
+用 `watch` 喂给选择器、未 dispose 的 binding、没有声明为全局或 static 变量的 spec，
+以及解析类型与 spec 声明类型不一致的调用。
 普通参数化 spec 省略 `key` 不报警，除非同一个 binding 用不同实参解析它；`aliveForever` 仍必须有显式 key。插件已作为独立包发布到 pub.dev。
 在业务包根目录的 `analysis_options.yaml` 中配置：
 
@@ -36,7 +37,7 @@ plugins:
 ```
 
 重启 IDE 分析服务，并从包根目录运行 `dart analyze --fatal-infos --fatal-warnings`，
-不要仅指定子目录。默认的十条 warning 可单独关闭；`view_model_cached_lookup` 是需在
+不要仅指定子目录。默认的十一条 warning 可单独关闭；`view_model_cached_lookup` 是需在
 `diagnostics` 中设为 `true` 才启用的 info。类型循环提醒不能替代运行时判环。
 完整英文接入说明、规则编号和扫描边界见
 [plugin guide](https://github.com/lwj1994/flutter_view_model/tree/main/packages/view_model_lint)。
@@ -100,7 +101,7 @@ Spec 只声明如何创建实例。第一次 `read` 创建 counter，同一 Bind
 
 通过 `update` 修改数据并通知，也可以显式调用 `notifyListeners()`。同步 `update` 同步通知；异步 `update` 在成功完成后通知。
 
-普通 host 同样可以 `watch`，并通过覆写 `onUpdate()` 请求刷新。业务响应使用下文的显式监听。普通 host 的所有权结束时，需要主动调用 `dispose()`。
+普通 host 同样可以 `watch`，并覆写 `onUpdate()`。一次同步变化送达所有监听之后，它才执行一次，因此不会读到更新了一半的值。如果另一个 host 的 `onUpdate` 接着改了它监听的内容，它会再执行一次。需要响应每一次变化时，使用下文的显式监听。普通 host 的所有权结束时，需要主动调用 `dispose()`。
 
 ## Flutter 适配同一个 Binding
 
@@ -136,6 +137,24 @@ class _CounterPageState extends State<CounterPage>
 `ViewModelStateMixin` 把 Binding 的刷新请求接到 Flutter，在 `State` 销毁时释放 Binding。业务逻辑留在模块中。
 
 每次 `build` 不会重新决定实例归属或订阅关系：重复 `watch` 不会增加重复订阅，后续某次 build 没有调用 `watch` 也不会自动取消订阅。
+
+看不见的 host 不会因为通知而重建。App 隐藏，或者 Flutter 关闭了该子树的 `TickerMode` 时，两个 Widget mixin 都会暂停刷新；恢复后如果期间有变化，只补一次刷新。被不透明路由盖住的页面、`CupertinoTabScaffold` 的非活动 tab、`Visibility(maintainState: true)` 都属于这种情况，不需要注册 route observer。被弹窗、底部面板或透明路由盖住但仍然可见的页面会继续更新；App 只是没有焦点、仍然可见时也一样，比如没有激活的桌面窗口。`recycle` 会立即刷新看不见的 host，让它们解析到新实例。`StateViewModelValueWatcher` 和 `StateViewModelSelector` 自己监听状态，不会暂停。
+
+`IndexedStack` 和保活的 `TabBarView` 子页面不会自动暂停。`IndexedStack` 的每个子页面用 `TickerMode(enabled: index == i, ...)` 包一层。`TabBarView` 切换时会同时露出两个子页面，所以子页面一进入可见范围就要启用：
+
+```dart
+AnimatedBuilder(
+  animation: controller.animation!,
+  builder: (context, child) => TickerMode(
+    enabled: controller.index == i ||
+        (controller.animation!.value - i).abs() < 1,
+    child: child!,
+  ),
+  child: tabs[i],
+)
+```
+
+如果被透明的页面路由盖住时也要暂停，使用 `PageRoutePauseProvider`：用 `viewModelBinding.addPauseProvider` 添加它，在 `didChangeDependencies` 里调用它的 `subscribe(route)`，并在 `navigatorObservers` 中注册 `ViewModel.routeObserver`。三步缺一步都不会暂停，完整示例见[类文档](https://pub.dev/documentation/view_model/latest/view_model/PageRoutePauseProvider-class.html)。
 
 ## 通过所有权组合模块
 
@@ -198,6 +217,20 @@ sequenceDiagram
 
 Spec 对象、构造参数、builder 返回对象的运行时类型和 `tag` 都不会单独决定身份。命中缓存时不会再次执行 builder。每个 parent generation 有独立的 Binding scope，因此两个 parent 使用同一个无 key 的 spec，不会共享 child。
 
+`T` 是调用处的类型参数。省略不写时，Dart 会先按接收处的类型推断，然后才看 spec。Getter 声明成接口，解析的就是接口，而不是 spec 声明的实现类：
+
+```dart
+final authSpec = ViewModelSpec<AuthServiceImpl>(
+  builder: AuthServiceImpl.new,
+  key: 'auth',
+);
+
+// 解析的是 AuthService：在共享的 AuthServiceImpl 之外又多出一个实例。
+AuthService get auth => viewModelBinding.read(authSpec);
+```
+
+写成 `read<AuthServiceImpl>(authSpec)`，或者把 spec 声明为 `ViewModelSpec<AuthService>`，让所有 Owner 都按接口解析。把 `authSpec` 传给类型为 `ViewModelFactory<AuthService>` 的参数，效果相同：接收方解析的是 `AuthService`。`view_model_lint` 用 `view_model_spec_type_mismatch` 报告这两种情况。
+
 如果独立 Owner 需要共享 counter，为 spec 设置显式 key：
 
 ```dart
@@ -207,7 +240,7 @@ final sharedCounterSpec = ViewModelSpec<CounterViewModel>(
 );
 ```
 
-每个 Owner 都通过自己的 `read/watch` 解析 `sharedCounterSpec`。最后一个 Owner 离开后，counter 自动销毁。带参数的 spec 应把区分实体的参数纳入 key；参数变化但 key 不变，仍复用最先创建的实例。
+每个 Owner 都通过自己的 `read/watch` 解析 `sharedCounterSpec`。最后一个 Owner 离开后，counter 自动销毁。带参数的 spec 应把区分实体的参数纳入 key；参数变化但 key 不变，仍复用最先创建的实例。无 key 的 spec 换了另一个普通值（例如另一个 ID）再次调用时，调试模式会打印警告。
 
 ## 持有与订阅分开
 
@@ -218,16 +251,17 @@ final sharedCounterSpec = ViewModelSpec<CounterViewModel>(
 
 两者都会保活实例。同一个 Binding 重复解析同一实例，不会重复增加 Owner。`watch` 建立的订阅持续到 Binding 或实例销毁，后续 `read` 不会移除它。解析新的 key 会额外持有一个实例，不会释放先前解析的 key。
 
-业务响应使用 `listen`、`listenState` 或 `listenStateSelect`。在初始化时注册一次，不要放进 getter 或 `build`。通过 Binding 注册的监听随 Binding 清理。
+业务响应使用 `listen`、`listenState` 或 `listenStateSelect`。在初始化时注册一次，不要放进 getter 或 `build`。通过 Binding 注册的监听随 Binding 清理。`recycle` 之后，同一个 Binding 再次解析该身份时，监听会接到新实例上继续工作；只监听、不读取的 host 需要自己调用一次 `read(spec)`。不要在 `recycle` 之后再注册一遍，否则每个回调会执行两次。
 
-在菱形依赖中，一次变化可能沿两条路径抵达同一个 parent。两条路径都需要传递：业务监听可能先看到中间值，再看到后续值。同步传播事务只合并 root 的 `onUpdate` 刷新请求，不合并业务通知。`onUpdate` 在第一个事件到达时请求刷新，不是事务结束后的业务回调。Microtask 和 `Future` 通知开启新事务；重入的状态变更按转换顺序派发。
+在菱形依赖中，一次变化可能沿两条路径抵达同一个 parent。两条路径都需要传递：业务监听可能先看到中间值，再看到后续值。同步传播事务只合并 root 的 `onUpdate` 刷新，不合并业务通知：所有通知送达之后，每个 root 刷新一次；只有另一个 root 的 `onUpdate` 又改了它监听的状态，才会再刷新。Microtask 和 `Future` 通知开启新事务；重入的状态变更按转换顺序派发。
 
 ## 生命周期边界
 
-- 普通实例自动销毁。模块自己的资源通过 `addDispose` 注册清理，例如 `addDispose(subscription.cancel)`。
+- 普通实例自动销毁。模块自己的资源通过 `addDispose` 注册清理，例如 `addDispose(subscription.cancel)`。销毁之后才注册的回调会立即执行，异步初始化晚完成也不会泄漏。清理时还需要依赖的，写在 `onDispose(arg)` 里、`super.onDispose(arg)` 之前；之后就不能再解析依赖了。`ViewModel.reset()` 期间什么都不能解析，测试里要先销毁 Binding 再 reset。`aliveForever` 实例比 Binding 活得久，要在这两步之间对它调用 `recycle`，例如 `binding.recycle(ViewModel.readCached<Session>(key: 'session'))`。提前回收的话，还活着的 Owner 可能又把它创建出来。
 - 生命周期钩子为 `onCreate`、`onBind`、`onUnbind`、`onDispose`。同一个 Binding ID 的首个所有权来源触发 `onBind`，最后一个来源移除时触发 `onUnbind`。
 - `aliveForever: true` 显式允许实例在没有外部 Owner 时继续存活，必须配显式 key。这样的 parent 也会保活已解析的 child。单独设置 key 没有这个效果。
 - `recycle(vm)` 对**所有 Owner** 强制销毁当前 generation。后续 getter 解析可以创建新的 generation 与依赖 scope。`ViewModel.reset()` 清空整个运行时，包括被保留的实例。
+- 监听、钩子或清理回调抛出的错误不会中断其余回调。例外是 `onDispose` 在 `super.onDispose(arg)` 之前抛错：该 ViewModel 剩余的清理会被跳过。错误交给 `ViewModelConfig.onError`；没有配置时交给 `FlutterError.reportError`，崩溃上报工具能收到。
 
 这些是生命周期控制入口。日常模块组合只需要 spec 与持有它的 Binding。
 
@@ -254,6 +288,22 @@ ViewModel 构造放在 spec builder 内，测试通过 Binding 解析实例，�
 
 ```sh
 flutter test --concurrency=1
+```
+
+监听和生命周期中的错误，只有发生在 `testWidgets` 的测试体执行期间才会让测试失败。纯 `test` 和 `tearDown` 里的错误不会；文件里只要声明过 `testWidgets`，连打印都没有。在每个测试文件里转发错误，它们才总能让测试失败：
+
+```dart
+import 'dart:async';
+
+setUp(() {
+  ViewModel.reset();
+  ViewModel.initialize(
+    config: ViewModelConfig(
+      onError: (error, stack, type) => Zone.current
+          .handleUncaughtError(error, stack ?? StackTrace.current),
+    ),
+  );
+});
 ```
 
 ## 参考

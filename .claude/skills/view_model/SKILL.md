@@ -49,6 +49,14 @@ This skill provides comprehensive instructions for using the `view_model` state 
 `userSpec('A')` 和 `userSpec('B')` 会返回第一次创建的实例；不同父模块使用同一个
 无 key Spec，也不会共享子实例。参数改变但 key 不变时，不会重新配置已有实例。
 
+`T` 是调用处的类型参数。省略不写时，Dart 先按接收处的类型推断，然后才看 Spec。
+Spec 声明为 `AuthServiceImpl`，而 getter 写成 `AuthService get auth => ...read(authSpec)`
+时，解析的是 `AuthService`，会得到另一个实例。接收处是父类型时，要写成
+`read<AuthServiceImpl>(authSpec)`；通过接口使用的服务，直接把 Spec 声明为
+`ViewModelSpec<AuthService>(builder: AuthServiceImpl.new)`。把 Spec 传给类型为
+`ViewModelFactory<AuthService>` 的参数也一样，接收方解析的是 `AuthService`。
+`view_model_lint` 的 `view_model_spec_type_mismatch` 会报告这两种情况。
+
 key 只决定身份，不决定永久保活。共享实例默认在最后一个 owner 离开后释放；
 只有需要在没有 owner 时继续存活，才设置带显式 key 的 `aliveForever: true`。
 
@@ -74,7 +82,7 @@ final userSpec = ViewModelSpec.arg<UserViewModel, String>(
 class MyPage extends StatefulWidget { ... }
 
 class _MyPageState extends State<MyPage> with ViewModelStateMixin {
-  late final vm = viewModelBinding.watch(counterSpec);
+  CounterViewModel get vm => viewModelBinding.watch(counterSpec);
 
   @override
   Widget build(BuildContext context) {
@@ -86,7 +94,7 @@ class _MyPageState extends State<MyPage> with ViewModelStateMixin {
 ### 在 StatelessWidget 中
 ```dart
 class MyWidget extends StatelessWidget with ViewModelStatelessMixin {
-  late final vm = viewModelBinding.watch(counterSpec);
+  CounterViewModel get vm => viewModelBinding.watch(counterSpec);
   
   @override
   Widget build(BuildContext context) => Text(vm.count.toString());
@@ -117,11 +125,13 @@ class MyWidget extends StatelessWidget with ViewModelStatelessMixin {
 是最终触发 binding 刷新，不负责执行自定义业务逻辑；不再提供
 `onDependencyNotify` 钩子。业务响应使用 `listen`、`listenState` 或
 `listenStateSelect`，在初始化时注册一次，不要放入反复访问的 getter。
-绑定持有的监听会在 binding 释放时自动清理。
+绑定持有的监听会在 binding 释放时自动清理。`recycle` 之后，同一个 binding 再次
+解析该实例时，监听会接到新实例上；只监听、不读取的 host 需要自己调用一次
+`read(spec)`。不要再注册一遍，否则每个回调会执行两次。
 
 同步事务只合并 root binding 的刷新请求，dependency 通知和业务回调逐条
-交付。root `onUpdate` 在首条通知时请求刷新，后续 Widget build 读取最终值；
-业务计算应放在显式监听中。多依赖更新可能产生中间值；状态监听内再次设置
+交付。所有通知送达之后，root `onUpdate` 才执行一次；只有另一个 root 的 `onUpdate`
+又改了它监听的状态，才会再执行。需要响应每一次变化的业务逻辑放在显式监听中。多依赖更新可能产生中间值；状态监听内再次设置
 状态时，状态立即生效，新事件等当前事件派发完毕后按顺序交付。
 
 ## 5. 状态管理进阶
@@ -141,14 +151,38 @@ class CounterViewModel extends StateViewModel<CounterState> {
 
 ## 6. 暂停/恢复 (Pause / Resume)
 
-为了让自动暂停生效，必须在 `MaterialApp` 中注册 `ViewModel.routeObserver`。
+Widget host 默认会自动暂停，不需要注册 route observer：App 隐藏，或 Flutter 关闭
+该子树的 `TickerMode` 时暂停刷新，恢复后如果期间有变化，只补一次刷新。只有 `recycle`
+会立即刷新已暂停的 host，让它解析到新实例。
+
+| 场景 | 默认行为 |
+| --- | --- |
+| 被不透明路由盖住的页面 | 暂停 |
+| `CupertinoTabScaffold` 的非活动 tab、`Visibility(maintainState: true)` | 暂停 |
+| 被弹窗、底部面板或透明路由盖住，仍然可见 | 继续更新 |
+| App 可见但没有焦点，例如没有激活的桌面窗口、分屏 | 继续更新 |
+| `IndexedStack` 子页面 | 不暂停，用 `TickerMode(enabled: index == i, ...)` 包一层 |
+| 保活的 `TabBarView` 子页面 | 不暂停，用下面的写法包一层 |
+| `StateViewModelValueWatcher`、`StateViewModelSelector` | 自己监听状态，不暂停 |
+
+`TabBarView` 切换时会同时露出两个子页面，只按“是否选中”启用会在滑动时显示旧内容：
 
 ```dart
-MaterialApp(
-  navigatorObservers: [ViewModel.routeObserver],
-  ...
+AnimatedBuilder(
+  animation: controller.animation!,
+  builder: (context, child) => TickerMode(
+    enabled: controller.index == i ||
+        (controller.animation!.value - i).abs() < 1,
+    child: child!,
+  ),
+  child: tabs[i],
 )
 ```
+
+被透明的页面路由盖住时也要暂停，才需要 `PageRoutePauseProvider`，三步缺一不可：
+通过 `viewModelBinding.addPauseProvider` 添加；在 `didChangeDependencies` 里调用它的
+`subscribe(route)`；在 `navigatorObservers` 中注册 `ViewModel.routeObserver`。完整示例见
+它的类文档。
 
 ## 7. 自动测试 (Testing)
 
@@ -167,6 +201,11 @@ test('counter increments', () {
 });
 ```
 
+监听和生命周期中的错误，只有发生在 `testWidgets` 的测试体执行期间才会让测试失败。纯
+`test` 和 `tearDown` 里的错误不会；文件里只要声明过 `testWidgets`，连打印都没有。每个
+测试文件都在 `setUp` 里先 `ViewModel.reset()`，再用转发到
+`Zone.current.handleUncaughtError` 的 `onError` 初始化。
+
 ## 8. 代码生成 (Code Generation)
 
 使用 `@GenSpec` 可以自动生成 `ViewModelSpec` 代码，减少样板代码。
@@ -181,7 +220,7 @@ class CounterViewModel with ViewModel { ... }
 ## 9. 最佳实践
 
 1. **依赖注入**: 在 ViewModel 内部直接使用 `viewModelBinding.read(otherSpec)` 获取依赖。
-2. **清理**: 永远优先使用 `addDispose()` 注册清理回调，而非手动覆写 `dispose()`。
+2. **清理**: 永远优先使用 `addDispose()` 注册清理回调，而非手动覆写 `dispose()`。销毁之后才注册的回调会立即执行。清理时还需要依赖的，写在 `onDispose(arg)` 里、`super.onDispose(arg)` 之前。`ViewModel.reset()` 期间不能解析，测试里先销毁 Binding，再 `recycle` 比它活得久的 `aliveForever` 实例，最后 reset；提前回收的话，还活着的 Owner 可能又把它创建出来。
 3. **单例**: 对全局状态（如 Auth, Config）使用 `aliveForever: true`。
 4. **性能**: 在 `ListView` 的 Item 中，如果只是为了获取数据而不期望整个 Item 随全局状态刷新，优先使用 `read`。
 5. **代码生成**: 配合 `view_model_annotation` 和 `view_model_generator` 使用 `@GenSpec` 减少样板代码。

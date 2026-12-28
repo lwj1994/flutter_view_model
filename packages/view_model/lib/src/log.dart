@@ -42,10 +42,10 @@ void viewModelLog(String s) {
 /// handling pipeline.
 ///
 /// If [ViewModelConfig.onError] is configured, the error is forwarded to it.
-/// If the callback itself throws, the original error is logged as a fallback.
-/// When no callback is configured, the error is always logged regardless of
-/// [ViewModelConfig.isLoggingEnabled] — errors must never be silently
-/// swallowed.
+/// Without a callback, or when the callback itself throws, the error goes to
+/// [FlutterError.reportError] regardless of
+/// [ViewModelConfig.isLoggingEnabled], so crash reporters see it and the body
+/// of a `testWidgets` test fails.
 void reportViewModelError(
   Object error,
   StackTrace? stack,
@@ -56,14 +56,29 @@ void reportViewModelError(
   if (handler != null) {
     try {
       handler(error, stack, type);
+      return;
     } catch (handlerError, handlerStack) {
-      debugPrint(
-        'view_model ERROR: onError callback threw ($handlerError)\n'
-        '$handlerStack\n'
-        'Original: $fallbackMessage: $error\n${stack ?? ""}',
-      );
+      _reportFlutterError(
+          handlerError, handlerStack, 'ViewModelConfig.onError callback threw');
     }
-  } else {
-    debugPrint('view_model ERROR: $fallbackMessage: $error\n${stack ?? ""}');
+  }
+  _reportFlutterError(error, stack, fallbackMessage);
+}
+
+void _reportFlutterError(Object error, StackTrace? stack, String context) {
+  try {
+    FlutterError.reportError(FlutterErrorDetails(
+      exception: error,
+      stack: stack,
+      library: 'view_model',
+      context: ErrorDescription(context),
+    ));
+  } catch (reporterError) {
+    // An application FlutterError.onError may throw. Callers report from
+    // notification and dispose chains that must still run to completion.
+    debugPrint(
+      'view_model ERROR: FlutterError.onError threw ($reporterError)\n'
+      'Original: $context: $error\n${stack ?? ""}',
+    );
   }
 }

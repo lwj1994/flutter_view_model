@@ -1,3 +1,79 @@
+## Unreleased
+
+Behavior changes to check when upgrading:
+
+- Errors thrown by listeners, lifecycle hooks, and cleanup go to
+  `FlutterError.reportError` when `ViewModelConfig.onError` is not set, or when
+  the handler itself throws. They used to be printed only, as a
+  `view_model ERROR:` line, so crash reporters never saw them. A `testWidgets`
+  test now fails when its body causes one. In debug builds the error shows up in
+  the attached tool, such as `flutter run` or the IDE, and no longer in the plain
+  console output. A plain `test` or a `tearDown` can therefore pass without
+  printing anything; forward errors with `onError` as the README shows.
+- Widget hosts no longer pause because a page route was pushed. They follow app
+  visibility and `TickerMode`, which Flutter turns off under an opaque route. The
+  default therefore needs no `ViewModel.routeObserver`, a page that stays visible
+  under a transparent route keeps updating, and opening or closing a route or
+  dialog no longer rebuilds every mounted host. To keep pausing on route changes,
+  add a `PageRoutePauseProvider` through `addPauseProvider` and subscribe it to
+  the route, as its class documentation shows; that still needs
+  `ViewModel.routeObserver`. `ViewModelStatelessMixin` hosts now follow
+  `TickerMode` as well.
+- `onUpdate` runs once after a synchronous propagation has been delivered, not at
+  its first notification, so a plain binding reads final values. A change made by
+  one binding's `onUpdate` refreshes the others again; a change a binding makes in
+  its own `onUpdate` does not call it again. Bindings that keep changing each
+  other's state this way are cut off after about 100 rounds, and an error reports
+  the loop. The refresh after a pause follows the same rules, so an error it
+  throws is reported as `ErrorType.listener`.
+- Binding-owned `listen`, `listenState`, and `listenStateSelect` continue on the
+  replacement after `recycle`, once the same binding resolves that type and key
+  again. They used to stop silently. Remove code that registers them again after
+  a `recycle`, or each callback runs twice. In a binding that only listens,
+  replace it with `read(spec)`, for example in `onUpdate`; nothing else resolves
+  the replacement there.
+- `addDispose` runs its callback immediately when the ViewModel is already
+  disposed. It used to drop the callback, which leaked resources opened by async
+  setup that finished late.
+
+Fixes:
+
+- A timer, stream subscription, or future started in a ViewModel constructor no
+  longer keeps the page that resolved the ViewModel in memory. Construction no
+  longer runs in a Zone.
+- A host whose `TickerMode` is turned on again shows the latest state in that
+  frame. It used to show the old state for one frame.
+- A widget host catches up as soon as the app is visible again. It used to wait
+  until the app also had focus. A desktop window that was uncovered but not
+  activated kept showing the old state, and so did a page while a native page
+  above it was closing, or on Android until a native dialog that opened on the way
+  back was dismissed. The `onResume` hook of a binding now runs at that earlier
+  moment too.
+- A widget with a `PageRoutePauseProvider` that is subscribed as its class
+  documentation shows resumes when the route above is removed instead of popped,
+  and when the widget moves to a route that is not covered. It used to stay
+  paused.
+- A ViewModel constructor that throws no longer ends the dependency scope of a
+  shared ViewModel that it used. The shared one could not resolve its
+  dependencies afterwards.
+- A builder can release the last other instance of its type. Resolving used to
+  fail with an error about a disposed Store.
+- A cached `ViewModelStatelessMixin` widget can leave the tree and return.
+- Binding IDs no longer repeat. Bindings whose identity hashes collided shared one
+  ownership entry on the ViewModels they held.
+- Notifying thousands of `listenState` and selector listeners no longer searches
+  the whole list for each of them.
+
+Additions:
+
+- Debug builds warn when an unkeyed spec is called with another plain value than
+  the one its cached instance was built from.
+- `package:view_model/view_model.dart` exports `ViewModelError` and
+  `PauseAwareController`.
+- Document how an omitted type argument, or a parameter typed as a spec of a
+  supertype, changes instance identity. `view_model_lint` reports both as
+  `view_model_spec_type_mismatch`.
+
 ## 1.4.0
 
 - Validate the runtime on Flutter 3.50 / Dart 3.14; CI follows the latest

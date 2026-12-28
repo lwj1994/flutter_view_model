@@ -32,7 +32,6 @@ class _InstagramAppState extends State<InstagramApp>
     final initState = init.state;
     return MaterialApp(
       debugShowCheckedModeBanner: false,
-      navigatorObservers: [ViewModel.routeObserver],
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(seedColor: Colors.deepPurple),
         useMaterial3: true,

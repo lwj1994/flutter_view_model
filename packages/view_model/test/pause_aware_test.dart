@@ -1,53 +1,8 @@
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:view_model/src/view_model/pause_aware.dart';
 import 'package:view_model/view_model.dart';
 
-// A simple ViewModel with a counter for testing.
-class CounterViewModel extends ViewModel {
-  int counter = 0;
-
-  void increment() {
-    counter++;
-    notifyListeners();
-  }
-}
-
-// A factory for creating CounterViewModel instances.
-class CounterViewModelFactory with ViewModelFactory<CounterViewModel> {
-  @override
-  CounterViewModel build() => CounterViewModel();
-}
-
-// A StatefulWidget that uses the ViewModelStateMixin for the test.
-class AwareWidget extends StatefulWidget {
-  const AwareWidget({Key? key}) : super(key: key);
-
-  @override
-  State<AwareWidget> createState() => _AwareWidgetState();
-}
-
-class _AwareWidgetState extends State<AwareWidget> with ViewModelStateMixin {
-  late final CounterViewModel viewModel;
-
-  @override
-  void initState() {
-    super.initState();
-    viewModel = viewModelBinding.watch(CounterViewModelFactory());
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      body: Center(
-        child: Text('Counter: ${viewModel.counter}'),
-      ),
-    );
-  }
-}
-
 void main() {
-  group('PageRouteAwareController Unit Tests', () {
+  group('PauseAwareController Unit Tests', () {
     late ViewModelBindingPauseProvider provider1;
     late ViewModelBindingPauseProvider provider2;
     late ViewModelBindingPauseProvider provider3;
@@ -174,71 +129,6 @@ void main() {
         await Future.microtask(() {});
         expect(resumeCount, 1,
             reason: 'onResume should not be called again if already resumed');
-      },
-    );
-  });
-
-  group('PageRouteAwareController Widget Integration Tests', () {
-    testWidgets(
-      'Widget does not rebuild when paused by route change and rebuilds on '
-      'resume',
-      (WidgetTester tester) async {
-        final routeObserver = ViewModel.routeObserver;
-        await tester.pumpWidget(MaterialApp(
-          navigatorObservers: [routeObserver],
-          home: const AwareWidget(),
-        ));
-
-        final awareWidgetFinder = find.byType(AwareWidget);
-        final state = tester.state(awareWidgetFinder) as _AwareWidgetState;
-        final viewModel = state.viewModel;
-
-        expect(find.text('Counter: 0'), findsOneWidget);
-
-        Navigator.of(tester.element(awareWidgetFinder)).push(
-          MaterialPageRoute(
-            builder: (_) => const Scaffold(body: Text('Second Page')),
-          ),
-        );
-        await tester.pumpAndSettle(const Duration(milliseconds: 1000));
-
-        viewModel.increment();
-        expect(viewModel.counter, 1);
-        await tester.pump(const Duration(seconds: 1));
-        Navigator.of(tester.element(find.byType(Scaffold))).pop();
-        await tester.pumpAndSettle(const Duration(milliseconds: 1000));
-
-        expect(find.text('Counter: 1'), findsOneWidget);
-      },
-    );
-
-    testWidgets(
-      'Widget pauses on app background and resumes on foreground',
-      (WidgetTester tester) async {
-        final routeObserver = ViewModel.routeObserver;
-        await tester.pumpWidget(MaterialApp(
-          navigatorObservers: [routeObserver],
-          home: const AwareWidget(),
-        ));
-
-        final awareWidgetFinder = find.byType(AwareWidget);
-        final state = tester.state(awareWidgetFinder) as _AwareWidgetState;
-        final viewModel = state.viewModel;
-
-        expect(find.text('Counter: 0'), findsOneWidget);
-
-        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
-        await tester.pump();
-
-        viewModel.increment();
-        expect(viewModel.counter, 1);
-        expect(find.text('Counter: 0'), findsOneWidget);
-
-        tester.binding
-            .handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-        await tester.pumpAndSettle();
-
-        expect(find.text('Counter: 1'), findsOneWidget);
       },
     );
   });

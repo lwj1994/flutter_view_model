@@ -7,8 +7,8 @@ mixin ViewModel {
   ViewModelBinding get viewModelBinding => ViewModelBinding();
 }
 class ViewModelBinding {
-  T read<T extends ViewModel>(ViewModelSpec<T> spec) => spec.builder();
-  T watch<T extends ViewModel>(ViewModelSpec<T> spec) => spec.builder();
+  T read<T extends ViewModel>(ViewModelFactory<T> spec) => spec.build();
+  T watch<T extends ViewModel>(ViewModelFactory<T> spec) => spec.build();
   void dispose() {}
 }
 mixin ViewModelStateMixin {
@@ -18,9 +18,12 @@ abstract class StateViewModel<S> with ViewModel {}
 class StateViewModelValueWatcher<S> {
   StateViewModelValueWatcher({required StateViewModel<S> viewModel});
 }
-class ViewModelSpec<T extends ViewModel> {
+abstract class ViewModelFactory<T> { T build(); }
+class ViewModelSpec<T extends ViewModel> extends ViewModelFactory<T> {
   final T Function() builder;
   ViewModelSpec({required this.builder, Object? key, bool aliveForever = false});
+  @override
+  T build() => builder();
 }
 ''';
 
@@ -31,6 +34,8 @@ class A with ViewModel {}
 
 class B with ViewModel {}
 
+class C extends B {}
+
 class S extends StateViewModel<int> {}
 
 final binding = ViewModelBinding();
@@ -39,11 +44,12 @@ final authSpec = ViewModelSpec(
   aliveForever: true,
 );
 final stateSpec = ViewModelSpec(builder: S.new);
+final ViewModelFactory<StateViewModel<int>> widened = stateSpec;
 final cached = binding.read(authSpec);
 
 class Page with ViewModelStateMixin {
   A get first => viewModelBinding.read(ViewModelSpec(builder: A.new));
-  B get second => viewModelBinding.read(ViewModelSpec(builder: B.new));
+  B get second => viewModelBinding.read(ViewModelSpec(builder: C.new));
   Object get watcher =>
       StateViewModelValueWatcher(viewModel: viewModelBinding.watch(stateSpec));
   late Object later;
@@ -51,15 +57,23 @@ class Page with ViewModelStateMixin {
     later = binding.read(stateSpec);
   }
 }
+
+class Other with ViewModelStateMixin {
+  A get first => viewModelBinding.read(ViewModelSpec(builder: A.new));
+}
 ''';
 
-// Both extractions insert after `Page`, so the second waits for round two.
+// Both extractions insert after `Page`, so the second waits for round two, as
+// does the one of `Other`, which needs another name. The next round must not
+// resolve `_bSpec` as a `C`: that is another instance.
 const _after = '''
 import 'package:view_model/view_model.dart';
 
 class A with ViewModel {}
 
 class B with ViewModel {}
+
+class C extends B {}
 
 class S extends StateViewModel<int> {}
 
@@ -70,6 +84,7 @@ final authSpec = ViewModelSpec(
   aliveForever: true,
 );
 final stateSpec = ViewModelSpec(builder: S.new);
+final ViewModelFactory<StateViewModel<int>> widened = stateSpec;
 A get cached => binding.read(authSpec);
 
 class Page with ViewModelStateMixin {
@@ -79,13 +94,19 @@ class Page with ViewModelStateMixin {
       StateViewModelValueWatcher(viewModel: viewModelBinding.read(stateSpec));
   late Object later;
   void init() {
-    later = binding.read(stateSpec);
+    later = binding.read<S>(stateSpec);
   }
 }
 
-final _bSpec = ViewModelSpec(builder: B.new);
+final ViewModelSpec<B> _bSpec = ViewModelSpec(builder: C.new);
 
-final _aSpec = ViewModelSpec(builder: A.new);
+final ViewModelSpec<A> _aSpec = ViewModelSpec(builder: A.new);
+
+class Other with ViewModelStateMixin {
+  A get first => viewModelBinding.read(_aSpec2);
+}
+
+final ViewModelSpec<A> _aSpec2 = ViewModelSpec(builder: A.new);
 ''';
 
 void main() {
@@ -122,10 +143,15 @@ plugins:
 ''');
       write('app/lib/main.dart', _before);
       final app = '${root.path}/app';
+      // The server otherwise leaves the compiled plugin in `~/.dartServer`.
+      final environment = {
+        'ANALYZER_STATE_LOCATION_OVERRIDE': '${root.path}/state',
+      };
       Future<ProcessResult> dart(List<String> arguments) => Process.run(
         Platform.resolvedExecutable,
         arguments,
         workingDirectory: pluginPath,
+        environment: environment,
       );
       String output(ProcessResult result) =>
           '${result.stdout}\n${result.stderr}';
@@ -140,7 +166,10 @@ plugins:
       expect(dryRun.exitCode, 0, reason: output(dryRun));
       expect(
         dryRun.stdout,
-        contains('4 fixes available in 1 files.'),
+        allOf(
+          contains('5 fixes available in 1 files.'),
+          contains('Check cached lookups of another type'),
+        ),
         reason: output(dryRun),
       );
       expect(File('$app/lib/main.dart').readAsStringSync(), _before);
@@ -150,24 +179,46 @@ plugins:
       expect(
         run.stdout,
         allOf(
-          contains('lib/main.dart:10  view_model_alive_forever_key'),
+          contains('lib/main.dart:12  view_model_alive_forever_key'),
           contains("Move the spec to the top-level variable '_bSpec'"),
-          contains('5 fixes applied in 1 files.'),
-          contains('1 view_model_lint diagnostics need a manual change'),
+          contains("Write the spec's type 'S' explicitly"),
+          contains('7 fixes applied in 1 files.'),
+          contains('Check cached lookups of another type'),
+          contains('2 view_model_lint diagnostics need a manual change'),
         ),
         reason: output(run),
       );
       expect(File('$app/lib/main.dart').readAsStringSync(), _after);
 
-      final analyzed = await Process.run(Platform.resolvedExecutable, [
-        'analyze',
-        '--format=machine',
-      ], workingDirectory: app);
+      // The next run leaves the fixed code alone. Without a type to write, it
+      // has nothing to remind of.
+      write('app/lib/main.dart', _after.replaceFirst("  key: 'auth',\n", ''));
+      final again = await dart(['run', 'bin/fix.dart', app]);
+      expect(
+        again.stdout,
+        allOf(
+          contains('1 fixes applied in 1 files.'),
+          isNot(contains('Check cached lookups')),
+          contains('2 view_model_lint diagnostics need a manual change'),
+        ),
+        reason: output(again),
+      );
+      expect(File('$app/lib/main.dart').readAsStringSync(), _after);
+
+      final analyzed = await Process.run(
+        Platform.resolvedExecutable,
+        ['analyze', '--format=machine'],
+        workingDirectory: app,
+        environment: environment,
+      );
       final codes = {
         for (final line in '${analyzed.stdout}'.split('\n'))
           if (line.split('|') case [_, _, final code, ...]) code.toLowerCase(),
       };
-      expect(codes, {'view_model_cached_instance'}, reason: output(analyzed));
+      expect(codes, {
+        'view_model_cached_instance',
+        'view_model_spec_type_mismatch',
+      }, reason: output(analyzed));
 
       final usage = await dart(['run', 'bin/fix.dart', '--bad']);
       expect(usage.exitCode, 64);

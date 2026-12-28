@@ -1,7 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:view_model/src/view_model/state_store.dart';
 import 'package:view_model/src/view_model/util.dart';
 import 'package:view_model/view_model.dart';
 
@@ -26,11 +25,15 @@ void main() {
     expect(owner.getName(),
         kDebugMode ? contains('ViewModelBinding') : 'ViewModelBinding');
     if (!kDebugMode) {
+      var captured = false;
       final locator = StackPathLocator(captureTrace: () {
-        fail('Non-debug names must not capture a stack.');
+        captured = true;
+        throw StateError('Non-debug names must not capture a stack.');
       });
       expect(locator.getCurrentObjectPath(), isEmpty);
       expect(locator.ready, isFalse);
+      // The locator catches what capturing throws.
+      expect(captured, isFalse);
     }
   });
 

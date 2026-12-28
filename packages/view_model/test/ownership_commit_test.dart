@@ -1,7 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:view_model/src/get_instance/manager.dart';
 import 'package:view_model/src/get_instance/store.dart';
-import 'package:view_model/src/view_model/state_store.dart';
 import 'package:view_model/view_model.dart';
 
 typedef _BindingHook = void Function(_Node, String);
@@ -139,6 +138,27 @@ void main() {
       'dispose:node',
       'cleanup:node'
     ]);
+  });
+
+  test('a dependency resolved in onCreate joins the owner at once', () {
+    final childSpec = ViewModelSpec<_Node>(
+      builder: () => _Node('child', events),
+      key: 'child',
+    );
+    final owner = _Owner(ViewModelSpec(
+      builder: () =>
+          _Node('parent', events, created: (vm) => vm.child(childSpec)),
+      key: 'parent',
+    ));
+    addTearDown(owner.dispose);
+
+    owner.vm;
+
+    // Like a dependency of the constructor, before the parent has its owner.
+    expect(
+      events.where((event) => event.endsWith(':${owner.id}')),
+      ['bind:child:${owner.id}', 'bind:parent:${owner.id}'],
+    );
   });
 
   test('onBind can read and watch the same generation reentrantly', () {

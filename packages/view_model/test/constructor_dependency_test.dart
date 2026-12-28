@@ -7,9 +7,7 @@ class ViewModelA extends ViewModel {
   late final ViewModelB viewModelB;
 
   ViewModelA() {
-    // The viewModelBinding.read<ViewModelB>() call happens here, in the
-    // constructor body.
-    // This is the core scenario we are testing.
+    // The lookup runs here, in the constructor body.
     viewModelB = viewModelBinding.readCached<ViewModelB>();
   }
 }
@@ -79,9 +77,7 @@ class ChildConsumerWidgetState extends State<ChildConsumerWidget>
 
 void main() {
   group('ViewModel Constructor Dependency', () {
-    testWidgets(
-        'should correctly resolve dependency from parent when '
-        'viewModelBinding.read is called in constructor',
+    testWidgets('a constructor can read an instance that another widget holds',
         (WidgetTester tester) async {
       final parentKey = GlobalKey<ParentProviderWidgetState>();
       final childKey = GlobalKey<ChildConsumerWidgetState>();
@@ -100,13 +96,8 @@ void main() {
       final parentState = parentKey.currentState;
       final childState = childKey.currentState;
 
-      // --- The Assertion ---
-      // We verify that the viewModelB instance inside viewModelA (created by
-      // the child)
-      // is the exact same instance that was provided by the parent widget.
-      // This proves that the dependency was correctly resolved via the context
-      // (thanks to the Zone mechanism) and not from a wrong global cache or
-      // fallback.
+      // `readCached` without a key returns the newest cached instance of the
+      // type, whoever holds it. The parent widget holds the only one here.
       expect(parentState, isNotNull);
       expect(childState, isNotNull);
       expect(childState!.consumingViewModelA, isNotNull);

@@ -27,6 +27,7 @@ enum ViewModelRuleKind {
   selectorWithWatch,
   undisposedBinding,
   temporarySpec,
+  specTypeMismatch,
   cachedLookup;
 
   /// Opt-in kinds are registered as lints, which stay off until enabled.
@@ -112,6 +113,15 @@ const _codes = <ViewModelRuleKind, LintCode>{
         'Declare it once as a top-level or static final and '
         'reuse that variable.',
   ),
+  ViewModelRuleKind.specTypeMismatch: LintCode(
+    'view_model_spec_type_mismatch',
+    "This call resolves '{0}', but the spec declares '{1}'. The type is part "
+        'of instance identity, so it does not get the instance the spec shares.',
+    severity: DiagnosticSeverity.WARNING,
+    correctionMessage:
+        "Write the spec's type argument explicitly: '<{1}>', or declare the "
+        'spec as the interface its callers use.',
+  ),
   ViewModelRuleKind.cachedLookup: LintCode(
     'view_model_cached_lookup',
     'A cached lookup only finds an instance that another owner created.',
@@ -122,7 +132,21 @@ const _codes = <ViewModelRuleKind, LintCode>{
   ),
 };
 
-class ViewModelRule extends AnalysisRule {
+/// [ViewModelRuleKind.specTypeMismatch] where a spec is handed on as a
+/// supertype, so the calls that resolve it there look consistent.
+const _widenedSpec = LintCode(
+  'view_model_spec_type_mismatch',
+  "This uses a spec of '{1}' as a spec of '{0}'. The type is part of instance "
+      "identity, so a call that resolves it as '{0}' does not get the instance "
+      'the spec shares.',
+  uniqueName: 'LintCode.view_model_spec_type_mismatch.widened',
+  severity: DiagnosticSeverity.WARNING,
+  correctionMessage:
+      "Declare the spec itself as '{0}', or let every call that resolves it "
+      "keep the type '{1}'.",
+);
+
+class ViewModelRule extends MultiAnalysisRule {
   final ViewModelRuleKind kind;
 
   ViewModelRule(this.kind)
@@ -134,7 +158,22 @@ class ViewModelRule extends AnalysisRule {
       );
 
   @override
-  LintCode get diagnosticCode => _codes[kind]!;
+  List<LintCode> get diagnosticCodes => [
+    _codes[kind]!,
+    if (kind == ViewModelRuleKind.specTypeMismatch) _widenedSpec,
+  ];
+
+  void report(
+    AstNode node, {
+    LintCode? code,
+    List<Object> arguments = const [],
+  }) {
+    reportAtNode(
+      node,
+      diagnosticCode: code ?? _codes[kind]!,
+      arguments: arguments,
+    );
+  }
 
   @override
   void registerNodeProcessors(
@@ -146,6 +185,15 @@ class ViewModelRule extends AnalysisRule {
     registry.addMethodInvocation(this, visitor);
     if (kind == ViewModelRuleKind.instanceHandoff) {
       registry.addConstructorDeclaration(this, visitor);
+    }
+    if (kind == ViewModelRuleKind.specTypeMismatch) {
+      registry.addArgumentList(this, visitor);
+      registry.addVariableDeclaration(this, visitor);
+      registry.addAssignmentExpression(this, visitor);
+      registry.addConstructorFieldInitializer(this, visitor);
+      registry.addAsExpression(this, visitor);
+      registry.addExpressionFunctionBody(this, visitor);
+      registry.addReturnStatement(this, visitor);
     }
   }
 }
@@ -303,13 +351,148 @@ Expression? _argument(ArgumentList arguments, String name) {
   return null;
 }
 
-/// The spec a framework resolution or binding listener consumes.
-Expression? _factoryOf(MethodInvocation node) {
-  final named = _argument(node.argumentList, 'factory');
+/// The spec a framework resolution, binding listener, or builder consumes.
+Expression? _factoryOf(ArgumentList node) {
+  final named = _argument(node, 'factory');
   if (named != null) return _unwrap(named);
-  final arguments = node.argumentList.arguments;
-  if (arguments.isEmpty || arguments.first is NamedArgument) return null;
-  return _unwrap(arguments.first.argumentExpression);
+  // Named arguments can come first.
+  final spec = node.arguments.where((a) => a is! NamedArgument).firstOrNull;
+  return spec == null ? null : _unwrap(spec.argumentExpression);
+}
+
+/// Calls whose type argument decides which instance their spec resolves to.
+bool _resolvesSpec(AstNode? node) => switch (node) {
+  MethodInvocation() =>
+    _calls(node, _resolveMethods) || _calls(node, _listenMethods),
+  InstanceCreationExpression() => _constructs(node, 'ViewModelBuilder'),
+  _ => false,
+};
+
+bool _isSpecClass(InterfaceElement element) =>
+    _isType(element, 'ViewModelFactory') ||
+    _specClasses.contains(element.name) && _inPackage(element);
+
+/// The `T` that [type] has as a `ViewModelFactory<T>` or a parameterized spec.
+DartType? _specArgument(DartType? type) {
+  if (type is! InterfaceType) return null;
+  final element = type.element;
+  // This runs for every argument and variable: the element caches its
+  // supertypes, and only a match is worth a substitution.
+  final spec = _isSpecClass(element)
+      ? element
+      : element.allSupertypes
+            .map((supertype) => supertype.element)
+            .where(_isSpecClass)
+            .firstOrNull;
+  return spec == null
+      ? null
+      : type.asInstanceOf(spec)?.typeArguments.firstOrNull;
+}
+
+/// The [_specArgument] of [type], unless no call can resolve it: a raw factory
+/// declares none, and an error where a spec is declared can leave its type
+/// unresolved or reduce it to `ViewModel`.
+DartType? _specType(DartType? type) {
+  final declared = _specArgument(type);
+  return declared == null ||
+          declared is DynamicType ||
+          _isUnresolved(declared) ||
+          declared is InterfaceType && _isType(declared.element, 'ViewModel')
+      ? null
+      : declared;
+}
+
+/// [type] and every type inside it.
+Iterable<DartType> _typesIn(DartType type) sync* {
+  yield type;
+  final inner = switch (type) {
+    InterfaceType(:final typeArguments) => typeArguments,
+    FunctionType() => [
+      type.returnType,
+      for (final parameter in type.formalParameters) parameter.type,
+      for (final parameter in type.typeParameters) ?parameter.bound,
+    ],
+    RecordType() => [
+      for (final field in type.positionalFields) field.type,
+      for (final field in type.namedFields) field.type,
+    ],
+    _ => const <DartType>[],
+  };
+  for (final type in inner) {
+    yield* _typesIn(type);
+  }
+}
+
+/// Whether [type], or a type inside it, could not be resolved.
+bool _isUnresolved(DartType type) =>
+    _typesIn(type).any((type) => type is InvalidType);
+
+/// Whether both types name one instance identity. Extension types do not exist
+/// at run time.
+bool _sameIdentity(DartType a, DartType b) =>
+    a == b ||
+    // The analyzer can damage the bounds of a function type that it erases.
+    !_typesIn(a).followedBy(_typesIn(b)).any((type) => type is FunctionType) &&
+        a.extensionTypeErasure == b.extensionTypeErasure;
+
+/// The expressions that [expression] can evaluate to.
+Iterable<Expression> _branches(Expression expression) sync* {
+  final value = _unwrap(expression);
+  if (value is ConditionalExpression) {
+    yield* _branches(value.thenExpression);
+    yield* _branches(value.elseExpression);
+  } else if (value is SwitchExpression) {
+    for (final branch in value.cases) {
+      yield* _branches(branch.expression);
+    }
+  } else if (value is BinaryExpression &&
+      value.operator.type == TokenType.QUESTION_QUESTION) {
+    yield* _branches(value.leftOperand);
+    yield* _branches(value.rightOperand);
+  } else {
+    yield value;
+  }
+}
+
+/// The types that the specs which [expression] can evaluate to declare, even
+/// those that no call can resolve. When they differ, their common type need not
+/// be one of them.
+Set<DartType> _declaredTypes(Expression expression) => {
+  for (final branch in _branches(expression)) ?_specArgument(branch.staticType),
+};
+
+/// The return type of the named function, method, or getter that owns [body].
+DartType? _returnType(FunctionBody? body) {
+  final owner = body?.parent;
+  if (owner is MethodDeclaration) {
+    return owner.declaredFragment?.element.returnType;
+  }
+  final declaration = owner?.parent;
+  return owner is FunctionExpression && declaration is FunctionDeclaration
+      ? declaration.declaredFragment?.element.returnType
+      : null;
+}
+
+/// Whether the parameter, variable, or function that takes [value] has a type
+/// that could not be resolved. Dart then infers `ViewModel` for any spec.
+bool _hasUnresolvedReceiver(Expression value) {
+  final parent = value.parent;
+  final Argument argument = parent is NamedArgument ? parent : value;
+  final receiver =
+      argument.correspondingParameter?.type ??
+      switch (parent) {
+        VariableDeclaration() => parent.declaredFragment?.element.type,
+        AssignmentExpression() => parent.writeType,
+        ConstructorFieldInitializer(
+          fieldName: SimpleIdentifier(element: FieldElement(:final type)),
+        ) =>
+          type,
+        ExpressionFunctionBody() || ReturnStatement() => _returnType(
+          value.thisOrAncestorOfType<FunctionBody>(),
+        ),
+        _ => null,
+      };
+  return receiver != null && _isUnresolved(receiver);
 }
 
 /// The variable or explicit getter that an identifier-like expression reads.
@@ -435,7 +618,7 @@ class _Visitor extends SimpleAstVisitor<void> {
       // A super parameter is reported where the super constructor declares it.
       if (parameter is SuperFormalParameter) continue;
       if (_isVm(parameter.declaredFragment?.element.type)) {
-        rule.reportAtNode(parameter);
+        rule.report(parameter);
       }
     }
   }
@@ -447,25 +630,30 @@ class _Visitor extends SimpleAstVisitor<void> {
       case ViewModelRuleKind.aliveForeverKey:
         _checkSpec(node);
       case ViewModelRuleKind.unmanagedConstruction:
-        if (_isVm(node.staticType) && !_managed(node)) rule.reportAtNode(node);
+        if (_isVm(node.staticType) && !_managed(node)) rule.report(node);
       case ViewModelRuleKind.selectorWithWatch:
         final viewModel = _argument(node.argumentList, 'viewModel');
         if (viewModel != null &&
             _constructs(node, 'StateViewModelValueWatcher') &&
             _isWatched(viewModel)) {
-          rule.reportAtNode(viewModel);
+          rule.report(viewModel);
         }
       case ViewModelRuleKind.undisposedBinding:
         if (_hasType(node.staticType, 'ViewModelBinding') &&
             _isUndisposed(node)) {
-          rule.reportAtNode(node);
+          rule.report(node);
         }
       case ViewModelRuleKind.temporarySpec:
         // A custom ViewModelFactory resolves by its own key() and often
         // takes per-call constructor arguments, so a fresh instance at each
         // call is the intended legacy usage and is not reported.
         if (_spec(node) != null && !_isStableSpec(node)) {
-          rule.reportAtNode(node);
+          rule.report(node);
+        }
+      case ViewModelRuleKind.specTypeMismatch:
+        final type = node.staticType;
+        if (_resolvesSpec(node) && type is InterfaceType) {
+          _checkSpecType(node, node.argumentList, type.typeArguments);
         }
       case ViewModelRuleKind.dependencyCycle:
       case ViewModelRuleKind.cachedInstance:
@@ -484,23 +672,27 @@ class _Visitor extends SimpleAstVisitor<void> {
       case ViewModelRuleKind.aliveForeverKey:
         _checkSpec(node);
       case ViewModelRuleKind.cachedInstance:
-        if (_isRetainable(node) && _stored(node)) rule.reportAtNode(node);
+        if (_isRetainable(node) && _stored(node)) rule.report(node);
       case ViewModelRuleKind.dependencyCycle:
         if (_isResolution(node) && _ownBinding(node)) _checkCycle(node);
       case ViewModelRuleKind.listenInBuild:
         if (_calls(node, _listenMethods) && _isRepeated(node)) {
-          rule.reportAtNode(node);
+          rule.report(node);
         }
       case ViewModelRuleKind.identityCollision:
         if (collisions[node] case final type?) {
-          rule.reportAtNode(node, arguments: [type]);
+          rule.report(node, arguments: [type]);
         }
       case ViewModelRuleKind.temporarySpec:
         if (_spec(node) != null && !_isStableSpec(node)) {
-          rule.reportAtNode(node);
+          rule.report(node);
+        }
+      case ViewModelRuleKind.specTypeMismatch:
+        if (_resolvesSpec(node)) {
+          _checkSpecType(node, node.argumentList, node.typeArgumentTypes);
         }
       case ViewModelRuleKind.cachedLookup:
-        if (_calls(node, _cachedMethods)) rule.reportAtNode(node);
+        if (_calls(node, _cachedMethods)) rule.report(node);
       case ViewModelRuleKind.unmanagedConstruction:
       case ViewModelRuleKind.instanceHandoff:
       case ViewModelRuleKind.selectorWithWatch:
@@ -508,6 +700,52 @@ class _Visitor extends SimpleAstVisitor<void> {
         break;
     }
   }
+
+  @override
+  void visitArgumentList(ArgumentList node) {
+    final call = node.parent;
+    // Framework calls that resolve a spec are checked as a whole, and an
+    // override such as `setProxy` replaces a builder, not the resolved type.
+    if (call is MethodInvocation && _inPackage(call.methodName.element) ||
+        call is InstanceCreationExpression &&
+            _inPackage(call.constructorName.element)) {
+      return;
+    }
+    for (final argument in node.arguments) {
+      _checkWidened(
+        argument.argumentExpression,
+        argument.correspondingParameter?.type,
+      );
+    }
+  }
+
+  @override
+  void visitVariableDeclaration(VariableDeclaration node) =>
+      _checkWidened(node.initializer, node.declaredFragment?.element.type);
+
+  @override
+  void visitAssignmentExpression(AssignmentExpression node) =>
+      _checkWidened(node.rightHandSide, node.writeType);
+
+  @override
+  void visitConstructorFieldInitializer(ConstructorFieldInitializer node) {
+    final field = node.fieldName.element;
+    if (field is FieldElement) _checkWidened(node.expression, field.type);
+  }
+
+  @override
+  void visitAsExpression(AsExpression node) =>
+      _checkWidened(node.expression, node.type.type);
+
+  @override
+  void visitExpressionFunctionBody(ExpressionFunctionBody node) =>
+      _checkWidened(node.expression, _returnType(node));
+
+  @override
+  void visitReturnStatement(ReturnStatement node) => _checkWidened(
+    node.expression,
+    _returnType(node.thisOrAncestorOfType<FunctionBody>()),
+  );
 
   void _checkCycle(MethodInvocation node) {
     final owner = node
@@ -520,7 +758,7 @@ class _Visitor extends SimpleAstVisitor<void> {
     }
     final path = dependencies.path(target.element, owner, {});
     if (path != null) {
-      rule.reportAtNode(
+      rule.report(
         node,
         arguments: [
           [owner, ...path].map((e) => e.name).join(' -> '),
@@ -535,7 +773,76 @@ class _Visitor extends SimpleAstVisitor<void> {
     final key = _argument(spec, 'key');
     if (key != null && _literalResult(key) is! NullLiteral) return;
     final alive = _literalResult(_argument(spec, 'aliveForever'));
-    if (alive is BooleanLiteral && alive.value) rule.reportAtNode(node);
+    if (alive is BooleanLiteral && alive.value) rule.report(node);
+  }
+
+  /// Dart infers an omitted type argument from the receiver first, so a
+  /// supertype receiver silently replaces the spec's own type.
+  void _checkSpecType(
+    Expression node,
+    ArgumentList arguments,
+    List<DartType>? typeArguments,
+  ) {
+    final spec = _factoryOf(arguments);
+    final declared = _specType(spec?.staticType);
+    final resolved = typeArguments?.firstOrNull;
+    if (spec == null ||
+        declared == null ||
+        resolved == null ||
+        resolved is DynamicType ||
+        _isUnresolved(resolved) ||
+        _hasUnresolvedReceiver(node)) {
+      return;
+    }
+    // Each branch has its own mismatch, except that resolving `ViewModel`
+    // throws whichever branch is taken.
+    if (_sameIdentity(declared, resolved) ||
+        _declaredTypes(spec).length > 1 &&
+            resolved is InterfaceType &&
+            !_isType(resolved.element, 'ViewModel')) {
+      _checkResolved(spec, resolved);
+      return;
+    }
+    rule.report(
+      node,
+      arguments: [resolved.getDisplayString(), declared.getDisplayString()],
+    );
+  }
+
+  /// Reports a spec that [expression] hands on as a supertype, [target].
+  void _checkWidened(Expression? expression, DartType? target) {
+    if (target == null) return;
+    // An async body or a FutureOr takes the spec itself.
+    _checkResolved(expression, _specType(context.typeSystem.flatten(target)));
+  }
+
+  /// Reports the branches of [expression] that declare another type than
+  /// [resolved].
+  void _checkResolved(Expression? expression, DartType? resolved) {
+    // A call that resolves a spec as no ViewModel at all does not compile, so
+    // it cannot create a second instance. Nor can `ViewModel` itself, which
+    // throws and which [_specType] leaves out.
+    if (resolved is! InterfaceType ||
+        !_isVm(resolved) ||
+        expression == null ||
+        _isFramework) {
+      return;
+    }
+    for (final spec in _branches(expression)) {
+      final declared = _specType(spec.staticType);
+      // Only this expression can reach a spec constructed in place.
+      if (declared == null ||
+          _sameIdentity(declared, resolved) ||
+          _spec(spec) != null ||
+          !context.typeSystem.isSubtypeOf(declared, resolved)) {
+        continue;
+      }
+      rule.report(
+        spec,
+        code: _widenedSpec,
+        arguments: [resolved.getDisplayString(), declared.getDisplayString()],
+      );
+    }
   }
 
   /// Follows a short chain of final variables and getters to a watch call.
@@ -574,12 +881,15 @@ class _Visitor extends SimpleAstVisitor<void> {
       holder = _written(parent);
     } else {
       // A temporary such as `ViewModelBinding().read(spec)` cannot be
-      // disposed later; any other use hands the binding to a new owner.
+      // disposed later; any other use hands the binding to a new owner, also
+      // the tear-off in `addTearDown(ViewModelBinding().dispose)`.
       return parent is ExpressionStatement ||
           parent is MethodInvocation &&
               parent.target == created &&
               parent.methodName.name != 'dispose' ||
-          parent is PropertyAccess && parent.target == created;
+          parent is PropertyAccess &&
+              parent.target == created &&
+              parent.propertyName.name != 'dispose';
     }
     if (holder == null) return false;
     // A top-level or static binding lives as long as the process, as an
@@ -790,7 +1100,7 @@ class _Collisions {
       if (!_calls(node, _resolveMethods)) return;
       final type = node.staticType;
       final scope = _bindingScope(node);
-      final factory = _factoryOf(node);
+      final factory = _factoryOf(node.argumentList);
       if (type is! InterfaceType || scope == null || factory == null) return;
       final Element? spec;
       ArgumentList? arguments;

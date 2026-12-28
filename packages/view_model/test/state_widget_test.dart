@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:view_model/src/view_model/state_store.dart';
 import 'package:view_model/view_model.dart';
 
 import 'test_widget.dart';
@@ -326,18 +325,14 @@ void main() {
       final state = testKey.currentState as TestPageState;
       final vm = state.viewModelBinding.read(fc);
 
-      var c = 0;
-      vm.listenState(onChanged: (p, n) {
-        print(n);
-        if (c == 0) assert(n == "2");
-        if (c == 1) assert(n == "3");
-        c++;
-      });
+      final states = <String?>[];
+      vm.listenState(onChanged: (p, n) => states.add(n));
 
       vm.setState("2");
       assert(vm.state == "2");
       vm.setState("3");
       assert(vm.state == "3");
+      expect(states, ["2", "3"]);
     });
 
     testWidgets('refresh viewModel', (tester) async {

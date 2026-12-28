@@ -28,8 +28,9 @@ final userSpec = ViewModelSpec<UserViewModel>(
 // Advanced listening in a Binding Host
 class AnalyticsTracker with ViewModelBinding {
   void init() {
-    // Selective listening: only fires when 'name' changes
-    viewModelBinding.listenStateSelect(
+    // Selective listening: only fires when 'name' changes. The state type
+    // cannot be inferred from the spec, so write the type arguments.
+    viewModelBinding.listenStateSelect<UserViewModel, UserState, String>(
       userSpec,
       selector: (state) => state.name,
       onChanged: (prev, curr) {

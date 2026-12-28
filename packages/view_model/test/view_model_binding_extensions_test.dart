@@ -388,66 +388,105 @@ void main() {
       expect(selectChangeCount, 1); // selector unchanged (still > 0)
     });
 
-    testWidgets('Additional extension coverage', (tester) async {
+    testWidgets('listen and recycle extensions reach the ViewModel',
+        (tester) async {
       final provider = ViewModelSpec(builder: () => TestViewModel());
       final stateProvider = ViewModelSpec(builder: () => TestStateViewModel(0));
+      var changes = 0;
+      final states = <(int, int)>[];
+      final selected = <(bool, bool)>[];
+      void expectEvents() {
+        expect(changes, 1);
+        expect(states, [(0, 1), (1, 2)]);
+        expect(selected, [(false, true)]);
+        changes = 0;
+        states.clear();
+        selected.clear();
+      }
 
-      // 1. StateViewModelBindingExtension: listenViewModel, recycleViewModel
+      // 1. StateViewModelBindingExtension
+      late _TestStateMixinWidgetState<TestViewModel> state;
       await tester.pumpWidget(MaterialApp(
         home: TestStateMixinWidget<TestViewModel>(
           provider: provider,
-          onState: (state) {
-            state.listenViewModel(factory: provider, onChanged: () {});
-            final vm = state.readViewModel(factory: provider);
-            state.recycleViewModel(vm);
-          },
+          onState: (it) => state = it,
         ),
       ));
+      state.listenViewModel(factory: provider, onChanged: () => changes++);
+      state.listenViewModelState<TestStateViewModel, int>(
+        factory: stateProvider,
+        onChanged: (p, c) => states.add((p, c)),
+      );
+      state.listenViewModelStateSelect<TestStateViewModel, int, bool>(
+        factory: stateProvider,
+        selector: (s) => s > 1,
+        onChanged: (p, c) => selected.add((p, c)),
+      );
+      state.readViewModel(factory: provider).increment();
+      state.readViewModel(factory: stateProvider)
+        ..increment()
+        ..increment();
+      expectEvents();
+      final stateVm = state.readViewModel(factory: provider);
+      state.recycleViewModel(stateVm);
+      expect(stateVm.isDisposed, isTrue);
       await tester.pump();
 
-      // 2. StatelessWidgetViewModelBindingExtension: listenViewModelState,
-      // listenViewModelStateSelect, recycleViewModel.
+      // 2. StatelessWidgetViewModelBindingExtension
+      late TestStatelessMixinWidget<TestViewModel> widget;
       await tester.pumpWidget(MaterialApp(
         home: TestStatelessMixinWidget<TestViewModel>(
           provider: provider,
-          onWidget: (widget) {
-            widget.listenViewModelState<TestStateViewModel, int>(
-              factory: stateProvider,
-              onChanged: (p, c) {},
-            );
-            widget.listenViewModelStateSelect<TestStateViewModel, int, bool>(
-              factory: stateProvider,
-              selector: (s) => s > 0,
-              onChanged: (p, c) {},
-            );
-            final vm = widget.readViewModel(factory: provider);
-            widget.recycleViewModel(vm);
-          },
+          onWidget: (it) => widget = it,
         ),
       ));
+      widget.listenViewModel(factory: provider, onChanged: () => changes++);
+      widget.listenViewModelState<TestStateViewModel, int>(
+        factory: stateProvider,
+        onChanged: (p, c) => states.add((p, c)),
+      );
+      widget.listenViewModelStateSelect<TestStateViewModel, int, bool>(
+        factory: stateProvider,
+        selector: (s) => s > 1,
+        onChanged: (p, c) => selected.add((p, c)),
+      );
+      widget.readViewModel(factory: provider).increment();
+      widget.readViewModel(factory: stateProvider)
+        ..increment()
+        ..increment();
+      expectEvents();
+      final statelessVm = widget.readViewModel(factory: provider);
+      widget.recycleViewModel(statelessVm);
+      expect(statelessVm.isDisposed, isTrue);
       await tester.pump();
 
-      // 3. ViewModelViewModelBindingExtension: listenViewModel,
-      // listenViewModelState, listenViewModelStateSelect.
+      // 3. ViewModelViewModelBindingExtension
       final parentProvider = ViewModelSpec(builder: () => ParentViewModel());
-
+      late ParentViewModel parent;
       await tester.pumpWidget(MaterialApp(
         home: TestStateMixinWidget<ParentViewModel>(
           provider: parentProvider,
-          onViewModel: (vm) {
-            vm.listenViewModel(factory: provider, onChanged: () {});
-            vm.listenViewModelState<TestStateViewModel, int>(
-              factory: stateProvider,
-              onChanged: (p, c) {},
-            );
-            vm.listenViewModelStateSelect<TestStateViewModel, int, bool>(
-              factory: stateProvider,
-              selector: (s) => s > 0,
-              onChanged: (p, c) {},
-            );
-          },
+          onViewModel: (vm) => parent = vm,
         ),
       ));
+      parent.listenViewModel(factory: provider, onChanged: () => changes++);
+      parent.listenViewModelState<TestStateViewModel, int>(
+        factory: stateProvider,
+        onChanged: (p, c) => states.add((p, c)),
+      );
+      parent.listenViewModelStateSelect<TestStateViewModel, int, bool>(
+        factory: stateProvider,
+        selector: (s) => s > 1,
+        onChanged: (p, c) => selected.add((p, c)),
+      );
+      parent.readViewModel(factory: provider).increment();
+      parent.readViewModel(factory: stateProvider)
+        ..increment()
+        ..increment();
+      expectEvents();
+      final childVm = parent.readViewModel(factory: provider);
+      parent.recycleViewModel(childVm);
+      expect(childVm.isDisposed, isTrue);
       await tester.pump();
     });
   });

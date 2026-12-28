@@ -44,7 +44,7 @@ void main() {
   group('DevTools integration and tracker', () {
     /// Function-level comment: Verify service dispose when not initialized.
     test('service dispose does not throw when not initialized', () {
-      DevToolsService.instance.dispose();
+      expect(DevToolsService.instance.dispose, returnsNormally);
     });
 
     /// Function-level comment: Validate lifecycle tracking and relationships.
@@ -88,11 +88,17 @@ void main() {
       expect(statsAfter.disposedInstances >= 1, isTrue);
     });
 
-    /// Function-level comment: Ensure service initialize runs without errors.
+    /// Function-level comment: Registering an extension twice would throw.
     test('service initialize registers extensions once', () {
-      final service = DevToolsService.instance;
-      // Only call initialize once to avoid duplicate extension registration
-      service.initialize();
+      final registered = <String>[];
+      DevToolsService(registerExtension: (name, _) => registered.add(name))
+        ..initialize()
+        ..initialize();
+
+      expect(registered, [
+        'ext.view_model.getViewModelData',
+        'ext.view_model.getDependencyGraph',
+      ]);
     });
 
     /// Function-level comment: Listener error handling does not crash tracker.

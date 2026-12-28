@@ -96,14 +96,8 @@ class _SubStatefulWidgetState extends State<SubStatefulWidget>
 class StatelessTestWidget extends StatelessWidget with ViewModelStatelessMixin {
   StatelessTestWidget({super.key});
 
-  final _tickerModeProvider = TickerModePauseProvider();
-
   @override
   Widget build(BuildContext context) {
-    print("StatelessTestWidget TickerMode = ${TickerMode.of(context)}");
-    // ignore: deprecated_member_use
-    _tickerModeProvider.subscribe(TickerMode.getNotifier(context));
-    viewModelBinding.addPauseProvider(_tickerModeProvider);
     final viewModel = viewModelBinding
         .watch<TestViewModel>(ViewModelSpec(builder: () => TestViewModel()));
     return Column(
@@ -150,7 +144,7 @@ void main() {
       await tester.tap(find.text('Increment'));
       await tester.pump();
       expect(find.text('Count: 0'), findsOneWidget);
-      // Check that the viewmodel is not paused anymore
+      // The change is held back: the host is still paused
       print("subWidgetState.isPaused = ${subWidgetState.isPaused}");
       expect(subWidgetState.isPaused, true);
 

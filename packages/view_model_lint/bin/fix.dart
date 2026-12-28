@@ -56,6 +56,13 @@ Future<void> main(List<String> arguments) async {
         ? '${summary.fixes.length} fixes available in $files files.'
         : '${summary.fixes.length} fixes applied in $files files.',
   );
+  if (summary.fixes.any((it) => it.code == 'view_model_spec_type_mismatch')) {
+    stdout.writeln(
+      'Writing the type of a spec changes which instance a call gets. Check '
+      'cached lookups of another type, such as an interface: they do not '
+      'follow, and they are not reported.',
+    );
+  }
   if (!dryRun && summary.remaining.isNotEmpty) {
     stdout.writeln(
       '${summary.remaining.length} view_model_lint diagnostics need a manual '

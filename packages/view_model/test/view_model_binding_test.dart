@@ -210,24 +210,21 @@ void main() {
   group('ViewModelBinding pause/resume missed updates', () {
     test('updates queued while paused, flushed on resume', () async {
       final ref = TestRefWithCounter();
-      final provider = ViewModelSpec(builder: () => SimpleVM());
-      final vm = ref.watch<SimpleVM>(provider);
-      ref.updates = 0;
-
+      addTearDown(ref.dispose);
       final pauseProvider = AppPauseProvider();
+      addTearDown(pauseProvider.dispose);
       ref.addPauseProvider(pauseProvider);
+      final vm = ref.watch(ViewModelSpec(builder: SimpleVM.new));
 
+      // The pause arrives on a stream, so it has to be awaited.
       pauseProvider.pause();
-      final baseline = ref.updates;
+      await Future<void>.delayed(Duration.zero);
       vm.notifyListeners();
-      await Future.delayed(const Duration(milliseconds: 20));
+      expect(ref.updates, 0);
 
       pauseProvider.resume();
-      await Future.delayed(const Duration(milliseconds: 20));
-      expect(ref.updates >= baseline + 1, isTrue);
-
-      ref.dispose();
-      pauseProvider.dispose();
+      await Future<void>.delayed(Duration.zero);
+      expect(ref.updates, 1);
     });
   });
 
@@ -325,18 +322,29 @@ void main() {
 
     test('unbind does not throw for arbitrary instance', () {
       final ref = TestRef();
+      addTearDown(ref.dispose);
       final vm = SimpleVM();
-      ref.unbind(vm);
-      ref.dispose();
+
+      expect(() => ref.unbind(vm), returnsNormally);
+      expect(vm.isDisposed, isFalse);
     });
 
-    test('removePauseProvider after add does not throw', () {
+    test('a removed pause provider no longer pauses the binding', () async {
       final ref = TestRef();
-      final provider = AppPauseProvider();
+      addTearDown(ref.dispose);
+      final provider = ViewModelBindingPauseProvider();
+      addTearDown(provider.dispose);
+
       ref.addPauseProvider(provider);
+      provider.pause();
+      await Future<void>.delayed(Duration.zero);
+      expect(ref.isPaused, isTrue);
+
       ref.removePauseProvider(provider);
-      provider.dispose();
-      ref.dispose();
+      expect(ref.isPaused, isFalse);
+      provider.pause();
+      await Future<void>.delayed(Duration.zero);
+      expect(ref.isPaused, isFalse);
     });
 
     test('reading with non-specific VM type throws', () {

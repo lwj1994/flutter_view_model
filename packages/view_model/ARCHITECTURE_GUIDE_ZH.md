@@ -83,6 +83,9 @@ sequenceDiagram
 - 实例 identity 是解析泛型 ViewModel 类型 `T` 加 effective `key`；`tag` 只用于
   分组。spec 对象、builder、构造参数都不参与身份：同一 binding 内两个不同的
   无 key spec 只要 `T` 相同，就解析到同一个实例。
+- `T` 是解析调用处的类型参数。省略不写时，Dart 先按接收处的类型推断，然后才看
+  spec；getter 声明成接口，解析的就是接口，而不是 spec 声明的实现类。应在调用处
+  写出 spec 的类型，或者直接把 spec 声明为接口类型。
 - root 内的 unkeyed VM 使用该 root binding 的私有 default key。
 - unkeyed child 使用 parent generation 的私有 default key。只要 parent 对象仍
   存活，即使 A/B root 加入或离开，该 key 也保持稳定。
@@ -105,13 +108,15 @@ sequenceDiagram
 | `read(spec)` | 是 | 是 | 否 | 是 |
 
 child 更新需要通知 parent 时，在 parent 内使用 `watch`。依赖通知逐条向上
-传播，同步事务只合并 root binding 的刷新请求。只需命令式调用且不希望 child
-状态通知冒泡时，使用 `read`。
+传播，同步事务只合并 root binding 的刷新：事务内的通知全部送达之后，每个 root
+刷新一次；只有另一个 root 的 `onUpdate` 又改了它监听的状态，才会再刷新。只需命令式
+调用且不希望 child 状态通知冒泡时，使用 `read`。
 
 业务响应使用 `listen*`，不再覆写已移除的 `onDependencyNotify`。在初始化时
 注册一次，不放进会重复求值的 getter。业务监听不参与 root 刷新去重，多个
 依赖更新时可能观察到中间值。状态监听中再次设置状态时，新状态立即生效，
-新的事件等待当前事件交付给所有剩余监听者后再派发。
+新的事件等待当前事件交付给所有剩余监听者后再派发。`recycle` 之后，同一个
+binding 再次解析该 identity 时，订阅会接到新实例上。
 
 ### Cached lookup 是高级 escape hatch
 
@@ -145,7 +150,8 @@ child 更新需要通知 parent 时，在 parent 内使用 `watch`。依赖通�
 
 builder 或 constructor 失败具有原子性：期间暂存的 dependency scope、children、
 listeners、owner paths 与 `addDispose` 注册的资源清理回调都会回滚。`onCreate` 异常继续沿用现有策略：交给
-`ViewModelConfig.onError`，实例继续完成创建。
+`ViewModelConfig.onError`，没有配置时交给 `FlutterError.reportError`，已构造的实例
+继续使用。
 
 所有权写入统一通过 handle 的 `bindOwner` / `unbindOwner`。解析先验证依赖边，
 登记依赖关系与销毁跟踪，再提交 handle sources 和 ViewModel refs，之后才调用
@@ -164,7 +170,13 @@ listeners、owner paths 与 `addDispose` 注册的资源清理回调都会回滚
 - 不提供原位替换 API。独立的新实例应使用新的显式 key；若明确要全局替换，先
   `recycle(vm)`，再让解析型 getter 在下次访问时通过 `watch(spec)`/`read(spec)`
   创建新的 handle 与 dependency tree。
-- 不要在 `dispose()` 中重新解析依赖。
+- 在 `onDispose(arg)` 里、`super.onDispose(arg)` 之前，依赖仍然可用。不要在
+  `dispose()` 或 `addDispose` 回调中解析依赖，它们在此之后才执行。
+- `ViewModel.reset()` 拒绝一切解析，`onDispose` 里的解析也不例外。`onDispose`
+  在 `super.onDispose(arg)` 之前抛错，会跳过该 ViewModel 剩余的清理，所以要先销毁
+  持有它的 Binding，再 reset。`aliveForever` 实例比 Binding 活得久，要在这两步之间
+  `recycle`。提前回收的话，还活着的 Owner 可能又把它创建出来。
+- 销毁之后才注册的 `addDispose` 回调会立即执行。
 
 ## 6. 独立 Binding Host
 

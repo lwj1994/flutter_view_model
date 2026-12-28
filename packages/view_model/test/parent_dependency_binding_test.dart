@@ -1,5 +1,4 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:view_model/src/view_model/state_store.dart';
 import 'package:view_model/view_model.dart';
 
 class _ChildViewModel with ViewModel {

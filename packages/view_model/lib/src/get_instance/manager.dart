@@ -44,6 +44,12 @@ class InstanceManager {
 
   bool get isResetting => _isResetting;
 
+  int _resetCount = 0;
+
+  /// Counts [disposeAll] runs. What a binding keeps for a later resolution
+  /// compares it to notice that its runtime is gone.
+  int get resetCount => _resetCount;
+
   void _requireNotResetting() {
     if (_isResetting) {
       throw ViewModelError(
@@ -243,6 +249,7 @@ class InstanceManager {
   void disposeAll({bool force = true}) {
     if (_isResetting) return;
     _isResetting = true;
+    _resetCount++;
     _ambiguousTagLookupWarnings.clear();
     try {
       final stores = _stores.values.cast<Store<dynamic>>().toList(

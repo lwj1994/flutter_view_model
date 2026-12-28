@@ -1,7 +1,7 @@
 # view_model_lint rules
 
 Good and bad examples for every diagnostic reported by `view_model_lint`.
-Enable the plugin as described in the [README](README.md). Ten rules are
+Enable the plugin as described in the [README](README.md). Eleven rules are
 warnings enabled by default; `view_model_cached_lookup` is an opt-in info.
 Rules with a quick fix offer it from the IDE lightbulb, and
 `view_model_lint_fix` applies them across a package; `dart fix` cannot apply
@@ -16,6 +16,7 @@ plugin fixes. See [Quick fixes](README.md#quick-fixes).
 | [`view_model_listen_in_build`](#view_model_listen_in_build) | warning | A listener registered on every build |
 | [`view_model_instance_handoff`](#view_model_instance_handoff) | warning | A ViewModel passed through a constructor |
 | [`view_model_identity_collision`](#view_model_identity_collision) | warning | Unkeyed resolutions that share one instance |
+| [`view_model_spec_type_mismatch`](#view_model_spec_type_mismatch) | warning | A spec resolved, or handed on, as another type than it declares |
 | [`view_model_selector_with_watch`](#view_model_selector_with_watch) | warning | A selector widget fed by `watch` |
 | [`view_model_undisposed_binding`](#view_model_undisposed_binding) | warning | A `ViewModelBinding` that is never disposed |
 | [`view_model_temporary_spec`](#view_model_temporary_spec) | warning | A spec that is not a top-level or static variable |
@@ -110,7 +111,10 @@ The result of `read`, `watch`, their host extensions, or a single cached query
 is stored in a field or top-level variable. After `recycle` or disposal, the
 field still points at the old, disposed generation.
 
-Quick fix: a `final` or `late final` field, or a top-level variable, becomes a getter.
+Quick fix: a `final` or `late final` field, or a top-level variable, becomes a
+getter. It is not offered where every access could resolve another instance: if
+an argument is a new object, as in `read(itemSpec(Object()))`, or the result of a
+function, store that argument in a field first.
 
 **Bad**
 
@@ -165,7 +169,11 @@ key, nothing can find that instance again, and the runtime rejects it before
 the builder runs.
 
 Quick fix: adds `key: 'auth'` for `authSpec`, or `(arg) => ('userCache', arg)`
-for a parameterized spec.
+for a parameterized spec. Two specs of one type with an equal key share an
+instance, so the name gets a number, as in `'auth2'`, if another spec of that
+type in the library has it. The fix does not check other libraries. It is not
+offered for a spec that uses its scope, such as the parameter of a method,
+because the key has to include that value.
 
 **Bad**
 
@@ -325,10 +333,15 @@ class ReportViewModel with ViewModel {
 
 **Good**
 
-Pass plain data, or let the receiver resolve the same spec through its own
-binding.
+Pass plain data, or let the receiver resolve the same keyed spec through its own
+binding. Without the key, each binding would get a counter of its own.
 
 ```dart
+final sharedCounterSpec = ViewModelSpec<CounterViewModel>(
+  builder: CounterViewModel.new,
+  key: 'shared-counter',
+);
+
 class CounterLabel extends StatelessWidget {
   const CounterLabel({super.key, required this.count});
   final int count;
@@ -342,12 +355,12 @@ class CounterBadge extends StatelessWidget with ViewModelStatelessMixin {
 
   @override
   Widget build(BuildContext context) {
-    return Text('${viewModelBinding.watch(counterSpec).state.count}');
+    return Text('${viewModelBinding.watch(sharedCounterSpec).state.count}');
   }
 }
 
 class ReportViewModel with ViewModel {
-  CounterViewModel get counter => viewModelBinding.read(counterSpec);
+  CounterViewModel get counter => viewModelBinding.read(sharedCounterSpec);
 }
 ```
 
@@ -442,6 +455,150 @@ class _CounterPageState extends State<CounterPage>
 
 Resolving the same unkeyed spec with the same argument in several places is
 fine, because one instance per binding is the intent.
+
+## `view_model_spec_type_mismatch`
+
+The type argument of a call is part of the instance identity. When it is
+omitted, Dart infers it from the receiver before it looks at the spec, so an
+interface-typed getter or a widget parameter resolves another type than the
+spec declares. The call then gets a different instance from the one other
+owners share. If the inferred type is `ViewModel` itself, as for an `Object`
+receiver, the runtime throws.
+
+A receiver typed as a plain interface that the ViewModel implements does not
+compile, because Dart infers `Never`. The rule reports that as well, and its
+quick fix solves it.
+
+Handing a spec on as a spec of a supertype has the same effect. A widget with a
+`ViewModelFactory<AuthService>` parameter resolves `AuthService`, and no call
+inside it looks wrong, so the rule reports the place where the type is lost: an
+argument, a typed variable or field, an assignment, a cast, or a return value.
+
+Quick fix: writes the spec's type as the type argument of the call, which moves
+only that call to the other instance. If other owners use the interface, for
+example with `maybeWatchCached<AuthService>(key: 'auth')`, declare the spec as
+the interface instead. There is no fix where a spec is only handed on, because
+the owners have to agree on a type first.
+
+**Bad**
+
+```dart
+abstract class AuthService with ViewModel {
+  bool get isSignedIn;
+}
+
+class AuthServiceImpl extends AuthService {
+  @override
+  bool isSignedIn = false;
+}
+
+final authSpec = ViewModelSpec<AuthServiceImpl>(
+  builder: AuthServiceImpl.new,
+  key: 'auth',
+);
+
+class AuthBadge extends StatelessWidget with ViewModelStatelessMixin {
+  AuthBadge({super.key, required this.spec});
+  final ViewModelFactory<AuthService> spec;
+
+  @override
+  Widget build(BuildContext context) =>
+      Text('${viewModelBinding.watch(spec).isSignedIn}');
+}
+
+// The badge resolves AuthService.
+Widget authBadge() => AuthBadge(spec: authSpec);
+
+class _CounterPageState extends State<CounterPage>
+    with ViewModelStateMixin<CounterPage> {
+  // Resolves AuthService.
+  AuthService get auth => viewModelBinding.read(authSpec);
+
+  @override
+  Widget build(BuildContext context) {
+    return StateViewModelValueWatcher<CounterState>(
+      // Resolves StateViewModel<CounterState>.
+      viewModel: viewModelBinding.read(counterSpec),
+      selectors: [(state) => state.count],
+      builder: (state) => Text('${state.count} ${auth.isSignedIn}'),
+    );
+  }
+}
+```
+
+**Good**
+
+Write the spec's type at the call. For a service used through its interface,
+declare the spec as the interface instead, so that every owner resolves the
+same type without writing it.
+
+```dart
+abstract class AuthService with ViewModel {
+  bool get isSignedIn;
+}
+
+class AuthServiceImpl extends AuthService {
+  @override
+  bool isSignedIn = false;
+}
+
+final authSpec = ViewModelSpec<AuthService>(
+  builder: AuthServiceImpl.new,
+  key: 'auth',
+);
+
+class AuthBadge extends StatelessWidget with ViewModelStatelessMixin {
+  AuthBadge({super.key, required this.spec});
+  final ViewModelFactory<AuthService> spec;
+
+  @override
+  Widget build(BuildContext context) =>
+      Text('${viewModelBinding.watch(spec).isSignedIn}');
+}
+
+Widget authBadge() => AuthBadge(spec: authSpec);
+
+class _CounterPageState extends State<CounterPage>
+    with ViewModelStateMixin<CounterPage> {
+  AuthService get auth => viewModelBinding.read(authSpec);
+
+  @override
+  Widget build(BuildContext context) {
+    return StateViewModelValueWatcher<CounterState>(
+      viewModel: viewModelBinding.read<CounterViewModel>(counterSpec),
+      selectors: [(state) => state.count],
+      builder: (state) => Text('${state.count} ${auth.isSignedIn}'),
+    );
+  }
+}
+```
+
+A call whose type argument already matches is not reported, whether it is
+written or inferred, as in `final counter = viewModelBinding.read(counterSpec)`.
+
+A reusable widget can also keep the type of any spec through a type parameter. A
+`StatefulWidget` has to pass it on to its state: in a plain `State<AuthBadge>`,
+`widget.spec` is a `ViewModelFactory<AuthService>` again, and the rule does not
+see that.
+
+```dart
+class AuthBadge<T extends AuthService> extends StatefulWidget {
+  const AuthBadge({super.key, required this.spec});
+  final ViewModelFactory<T> spec;
+
+  @override
+  State<AuthBadge<T>> createState() => _AuthBadgeState<T>();
+}
+
+class _AuthBadgeState<T extends AuthService> extends State<AuthBadge<T>>
+    with ViewModelStateMixin<AuthBadge<T>> {
+  // Resolves the type that the spec declares.
+  AuthService get auth => viewModelBinding.watch<T>(widget.spec);
+
+  @override
+  Widget build(BuildContext context) => Text('${auth.isSignedIn}');
+}
+```
 
 ## `view_model_selector_with_watch`
 
@@ -567,8 +724,14 @@ A custom `ViewModelFactory` is not reported. It resolves by its own `key()` and
 often takes per-call constructor arguments, so constructing it at the call is
 the intended usage.
 
-Quick fixes: make an instance-field spec `static`, or move a spec that captures
-nothing from its scope to a private top-level `final`.
+Quick fixes: make an instance-field spec `static`, or move the spec to a private
+top-level `final` of the same type. A field that has to stay an instance member,
+for example because other code reads `widget.spec`, keeps a reference to the
+moved spec. Neither fix is offered where the spec depends on its place: it uses a
+name from its scope, such as a local variable or an instance member, or an
+argument such as `key: Session.userId` can differ from call to call. The fixes
+check only the library of the field, so a read such as `page.spec` in another
+library needs a manual change.
 
 **Bad**
 

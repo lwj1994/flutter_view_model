@@ -11,7 +11,7 @@ Packages under `packages/`:
 - `view_model`: main Flutter package
 - `view_model_annotation`: annotation package for code generation
 - `view_model_generator`: source_gen/build package for `@GenSpec`
-- `view_model_lint`: optional native analyzer plugin (Dart 3.13+), ten usage
+- `view_model_lint`: optional native analyzer plugin (Dart 3.13+), eleven usage
   warnings plus the opt-in `view_model_cached_lookup` info, IDE quick fixes, and
   the `view_model_lint:fix` batch command; recommend enabling it in business
   packages. Test with
@@ -230,8 +230,10 @@ watchCachesByTag/readCachesByTag
 - 不提供原位替换实例的 `recreate` API。需要新实例时，使用显式新 key；若明确
   接受影响所有 owners，也可先 `recycle`，再由 getter 通过 `watch/read(spec)`
   重新解析。
-- 同步通知使用 propagation transaction，仅合并 root binding 的刷新请求；
-  dependency binding 逐条转发通知，业务响应使用显式 `listen*`。状态事件按
+- 同步通知使用 propagation transaction，仅合并 root binding 的刷新请求，并在
+  最外层通知全部送达后让每个 root 刷新一次；只有另一个 root 的 `onUpdate` 又改动
+  它监听的状态，才会再刷新。dependency binding 逐条转发通知，
+  业务响应使用显式 `listen*`，`recycle` 后随同一 binding 的再次解析接续。状态事件按
   发生顺序派发，包括监听回调中再次设置状态。异步 microtask/Future 通知必须
   开启新事务。
 

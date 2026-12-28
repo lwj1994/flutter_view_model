@@ -5,6 +5,8 @@
 /// state comparison logic.
 library;
 
+import 'package:flutter/foundation.dart';
+
 /// The type of error reported by [ViewModelConfig.onError].
 enum ErrorType {
   /// An error thrown during listener notification
@@ -63,9 +65,14 @@ class ViewModelConfig {
   /// Global error handler for ViewModel errors.
   ///
   /// This callback is invoked when an error occurs during listener
-  /// notification or resource disposal. By default, errors are only logged.
-  /// Provide a custom handler to implement different error handling
-  /// strategies (e.g., reporting to crash analytics).
+  /// notification, a lifecycle callback, or resource disposal. By default,
+  /// errors go to [FlutterError.reportError]: crash reporters that hook
+  /// [FlutterError.onError] receive them. A custom handler replaces that
+  /// default.
+  ///
+  /// By default an error fails a `testWidgets` test only while its body runs.
+  /// Tests can forward errors to `Zone.current.handleUncaughtError` to fail in
+  /// a plain `test` and in `tearDown` too.
   ///
   /// Parameters:
   /// - [error]: The error object that was thrown

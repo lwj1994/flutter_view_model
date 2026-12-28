@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:view_model/src/view_model/state_store.dart';
 import 'package:view_model/view_model.dart';
 
 class TestPage extends StatefulWidget {

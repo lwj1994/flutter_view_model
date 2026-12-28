@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
-import 'package:view_model/src/view_model/state_store.dart';
+import 'package:view_model/src/view_model/binding_zone.dart'
+    show ViewModelBindingHandler;
 import 'package:view_model/src/view_model/view_model_binding.dart'
     show ViewModelDependencyBinding;
 import 'package:view_model/view_model.dart';
@@ -88,6 +91,37 @@ final _throwingParentSpec = ViewModelSpec<_ThrowingParentViewModel>(
   key: 'throwing-parent',
 );
 
+/// Resolves [children] in its constructor and records every binding it joins.
+class _OwnedViewModel with ViewModel {
+  _OwnedViewModel(this.name, List<ViewModelFactory<_OwnedViewModel>> children) {
+    children.forEach(viewModelBinding.read);
+  }
+
+  static final joined = <(String name, String bindingId)>[];
+
+  final String name;
+
+  @override
+  void onBind(InstanceArg arg, String bindingId) {
+    super.onBind(arg, bindingId);
+    joined.add((name, bindingId));
+  }
+}
+
+ViewModelFactory<_OwnedViewModel> _ownedSpec(
+  String name, [
+  List<ViewModelFactory<_OwnedViewModel>> children = const [],
+]) =>
+    ViewModelSpec(
+      builder: () => _OwnedViewModel(name, children),
+      key: ('owned', name),
+    );
+
+/// Resolves its dependency on the first use.
+class _LazyParentViewModel with ViewModel {
+  _OwnedViewModel get child => viewModelBinding.read(_ownedSpec('lazy'));
+}
+
 class _AtomicParentViewModel with ViewModel {
   _RollbackChildViewModel get child =>
       viewModelBinding.read(_rollbackChildSpec);
@@ -97,6 +131,19 @@ final _atomicParentSpec = ViewModelSpec<_AtomicParentViewModel>(
   builder: _AtomicParentViewModel.new,
   key: 'atomic-parent',
 );
+
+/// Runs a script inside its constructor.
+class _ScriptedViewModel with ViewModel {
+  _ScriptedViewModel(void Function(_ScriptedViewModel self) script) {
+    script(this);
+  }
+
+  _AtomicParentViewModel get service =>
+      viewModelBinding.read(_atomicParentSpec);
+
+  _RollbackChildViewModel get child =>
+      viewModelBinding.read(_rollbackChildSpec);
+}
 
 class _RuntimeCycleAViewModel with ViewModel {
   _RuntimeCycleBViewModel get dependency =>
@@ -186,8 +233,103 @@ void main() {
     ViewModel.reset();
     _RollbackChildViewModel.created = 0;
     _RollbackChildViewModel.disposed = 0;
+    _OwnedViewModel.joined.clear();
   });
   tearDown(ViewModel.reset);
+
+  test('dependencies of a constructor join the resolving page at once', () {
+    final page = ViewModelBinding();
+    addTearDown(page.dispose);
+
+    page.read(ViewModelSpec<_OwnedViewModel>(
+      builder: () {
+        // A complete resolution inside the builder must not end this one.
+        page.read(_ownedSpec('argument'));
+        return _OwnedViewModel('parent', [
+          _ownedSpec('first', [_ownedSpec('nested')]),
+          _ownedSpec('second'),
+        ]);
+      },
+    ));
+
+    final joined = _OwnedViewModel.joined;
+    expect(
+      [
+        for (final (name, id) in joined)
+          if (id == page.id) name,
+      ],
+      ['argument', 'first', 'nested', 'second', 'parent'],
+    );
+    expect(joined.where((it) => it.$1 == 'nested'), hasLength(2),
+        reason: 'its parent and the page');
+  });
+
+  test('a parent used by another constructor keeps its own owners', () {
+    final app = ViewModelBinding();
+    addTearDown(app.dispose);
+    final page = ViewModelBinding();
+    addTearDown(page.dispose);
+    final service = app.read(
+      ViewModelSpec<_LazyParentViewModel>(builder: _LazyParentViewModel.new),
+    );
+
+    page.read(ViewModelSpec<_OwnedViewModel>(
+      builder: () {
+        service.child;
+        return _OwnedViewModel('page', const []);
+      },
+    ));
+
+    final owners = [
+      for (final (name, id) in _OwnedViewModel.joined)
+        if (name == 'lazy') id,
+    ];
+    expect(owners, contains(app.id));
+    expect(owners, isNot(contains(page.id)));
+  });
+
+  test('a builder runs in the Zone of its caller', () {
+    final binding = ViewModelBinding();
+    addTearDown(binding.dispose);
+    late final Zone builderZone;
+    binding.read(ViewModelSpec<_RollbackChildViewModel>(
+      builder: () {
+        builderZone = Zone.current;
+        return _RollbackChildViewModel();
+      },
+    ));
+
+    // Timers and subscriptions started by a constructor keep their Zone alive.
+    // A Zone made for this resolution would retain the binding and its page.
+    expect(builderZone, same(Zone.current));
+  });
+
+  test('a failed builder restores the previous construction context', () {
+    final page = ViewModelBinding();
+    addTearDown(page.dispose);
+
+    page.read(ViewModelSpec<_OwnedViewModel>(
+      builder: () {
+        expect(() => page.read(_throwingParentSpec), throwsStateError);
+        return _OwnedViewModel('parent', [_ownedSpec('child')]);
+      },
+    ));
+    expect(
+      [
+        for (final (name, id) in _OwnedViewModel.joined)
+          if (id == page.id) name,
+      ],
+      ['child', 'parent'],
+      reason: 'the child joins the page while its parent is being built',
+    );
+
+    expect(() => page.read(_throwingParentSpec), throwsStateError);
+    expect(
+      () => ViewModelBindingHandler().binding,
+      throwsA(isA<ViewModelError>()),
+      reason: 'no builder is running any more',
+    );
+  });
 
   test('unkeyed self recursion fails with a construction lineage error', () {
     final owner = ViewModelBinding();
@@ -246,10 +388,10 @@ void main() {
 
   test('onCreate cycle follows onError and keeps the existing lifecycle policy',
       () {
-    final errors = <Object>[];
+    final errors = <(Object, ErrorType)>[];
     ViewModel.initialize(
       config: ViewModelConfig(
-        onError: (error, stackTrace, type) => errors.add(error),
+        onError: (error, stackTrace, type) => errors.add((error, type)),
       ),
     );
     final owner = ViewModelBinding();
@@ -258,15 +400,14 @@ void main() {
 
     expect(viewModel.isDisposed, isFalse);
     expect(
-      errors,
-      contains(
-        isA<ViewModelError>().having(
-          (error) => error.toString(),
-          'message',
-          contains('Circular ViewModel construction'),
-        ),
+      errors.single.$1,
+      isA<ViewModelError>().having(
+        (error) => error.toString(),
+        'message',
+        contains('Circular ViewModel construction'),
       ),
     );
+    expect(errors.single.$2, ErrorType.lifecycle);
 
     owner.dispose();
     expect(viewModel.isDisposed, isTrue);
@@ -284,6 +425,67 @@ void main() {
     expect(_RollbackChildViewModel.disposed, 1);
 
     owner.dispose();
+  });
+
+  test('a failed constructor keeps the scope of a ViewModel it used', () {
+    final app = ViewModelBinding();
+    addTearDown(app.dispose);
+    final page = ViewModelBinding();
+    addTearDown(page.dispose);
+    final service = app.read(_atomicParentSpec);
+
+    expect(
+      () => page.read(ViewModelSpec<_ScriptedViewModel>(
+        builder: () => _ScriptedViewModel((self) {
+          // The first use of the scope that belongs to the service.
+          self.service.child;
+          throw StateError('page failed');
+        }),
+      )),
+      throwsA(isA<StateError>()),
+    );
+
+    final child = service.child;
+    expect(_RollbackChildViewModel.created, 1);
+    expect(child.isDisposed, isFalse);
+    expect(child.refHandler.owners, isNot(contains(same(page))));
+
+    app.dispose();
+    expect(child.isDisposed, isTrue);
+  });
+
+  test('a scope follows its own constructor, not a nested one', () {
+    final app = ViewModelBinding();
+    addTearDown(app.dispose);
+    // [self] is under construction when a nested builder first uses its scope.
+    ViewModelSpec<_ScriptedViewModel> spec({required bool nestedFails}) =>
+        ViewModelSpec(
+          builder: () => _ScriptedViewModel((self) {
+            try {
+              app.read(ViewModelSpec<_LazyParentViewModel>(builder: () {
+                self.child;
+                if (nestedFails) throw StateError('nested failed');
+                return _LazyParentViewModel();
+              }));
+            } on StateError {
+              return;
+            }
+            throw StateError('outer failed');
+          }),
+        );
+
+    final survivor = app.read(spec(nestedFails: true));
+    expect(survivor.child.isDisposed, isFalse);
+    expect(_RollbackChildViewModel.created, 1);
+
+    final page = ViewModelBinding();
+    addTearDown(page.dispose);
+    expect(
+      () => page.read(spec(nestedFails: false)),
+      throwsA(isA<StateError>()),
+    );
+    expect(_RollbackChildViewModel.created, 2);
+    expect(_RollbackChildViewModel.disposed, 1);
   });
 
   test('runtime indirect ownership cycle is rejected atomically', () {

@@ -57,17 +57,19 @@ plugins:
     version: ^1.4.0
 ```
 
-Ten warnings are enabled by default: `view_model_dependency_cycle`,
+Eleven warnings are enabled by default: `view_model_dependency_cycle`,
 `view_model_cached_instance`, `view_model_alive_forever_key`,
 `view_model_unmanaged_construction`, `view_model_listen_in_build`,
 `view_model_instance_handoff`, `view_model_identity_collision`,
-`view_model_selector_with_watch`, `view_model_undisposed_binding`, and
-`view_model_temporary_spec`. `view_model_cached_lookup` is an opt-in info; enable
+`view_model_spec_type_mismatch`, `view_model_selector_with_watch`,
+`view_model_undisposed_binding`, and `view_model_temporary_spec`.
+`view_model_cached_lookup` is an opt-in info; enable
 it with `view_model_cached_lookup: true` under the plugin's `diagnostics` map.
 `packages/view_model_lint/RULES.md` shows a good and a bad example for every
 rule; use it when fixing a diagnostic. The IDE offers quick fixes for
 `view_model_cached_instance`, `view_model_alive_forever_key`,
-`view_model_selector_with_watch`, and `view_model_temporary_spec`; `dart fix`
+`view_model_spec_type_mismatch`, `view_model_selector_with_watch`, and
+`view_model_temporary_spec`; `dart fix`
 cannot apply plugin fixes, so apply them in bulk with
 `dart pub global run view_model_lint:fix [--dry-run]` from the package root.
 After restarting the IDE analysis server, run
@@ -115,6 +117,16 @@ On a cache hit, the existing instance is returned without running the builder.
 | Same `T`, equal explicit keys | Shares one instance across bindings while it remains alive. |
 | Different `T`, equal explicit keys | Separate instances. |
 
+`T` is the type argument of the call. When it is omitted, Dart infers it from the
+receiver before the spec, so `AuthService get auth => binding.read(authSpec)`
+resolves `AuthService` even when `authSpec` declares `AuthServiceImpl`, and gets a
+second instance. Whenever the receiver has a supertype (an interface getter or
+field, `StateViewModelValueWatcher(viewModel: ...)`, a `Listenable` parameter),
+write `read<AuthServiceImpl>(authSpec)`. For a service used through its
+interface, declare `ViewModelSpec<AuthService>(builder: AuthServiceImpl.new)`.
+Handing `authSpec` on to a `ViewModelFactory<AuthService>` parameter, field, or
+variable loses the type as well: whoever resolves it there gets `AuthService`.
+
 Keep ordinary modules unkeyed when one instance per binding is intended. Set a
 key when owners must share an instance or when one binding needs distinct
 instances of the same `T`. For argument-based specs, encode the arguments that
@@ -129,7 +141,8 @@ final userSpec = ViewModelSpec.arg<UserViewModel, String>(
 
 Here `userSpec('A')` and `userSpec('B')` resolve different instances. Without
 the key callback, both resolve the first-created `UserViewModel` in the same
-binding. New arguments with an unchanged key do not reconfigure that instance.
+binding, and debug builds print a warning. New arguments with an unchanged key do
+not reconfigure that instance.
 Calling the same unkeyed spec from two different parents does not share a child.
 
 A key controls identity, not retention. Shared instances still auto-dispose
@@ -198,13 +211,15 @@ class CheckoutViewModel with ViewModel {
   transactions coalesce root refresh requests, not dependency notifications.
   The chain is child notification → parent notification → refresh request for
   bindings watching the parent. `read` holds the child without forwarding its
-  state notifications. Root `onUpdate` requests a refresh at the first event;
-  perform business computations in explicit listeners, not in `onUpdate`.
-  Use `listen` / `listenState` / `listenStateSelect` for explicit business
-  reactions; register once during initialization, not in a getter. Do not
-  override the removed `onDependencyNotify` hook. Business listeners may see
-  intermediate values as dependencies update. State listener events remain in
-  transition order even when a callback synchronously sets another state.
+  state notifications. Root `onUpdate` runs once after the whole synchronous
+  propagation has been delivered, and again only if another root's `onUpdate`
+  changes state it watches; it does not see each individual change. Use
+  `listen` / `listenState` / `listenStateSelect` for
+  explicit business reactions; register once during initialization, not in a
+  getter. Do not override the removed `onDependencyNotify` hook. Business
+  listeners may see intermediate values as dependencies update. State listener
+  events remain in transition order even when a callback synchronously sets
+  another state.
 - Keep dependency access inside `viewModelBinding` so each resolved module is
   owned by the parent generation. The parent's current root bindings are also
   mirrored to already-resolved children in real time.
@@ -431,7 +446,10 @@ See `examples/sharing_example.dart` for the complete example.
   - `watchCachesByTag`/`readCachesByTag`: every matched instance is bound; only
     the watch variant listens to ViewModel notifications, while both variants
     observe handle disposal/recycle.
-- `listen/listenState/listenStateSelect`: side-effect listeners, auto-cleaned on binding dispose.
+- `listen/listenState/listenStateSelect`: side-effect listeners, auto-cleaned on
+  binding dispose. After `recycle` they continue on the replacement once the same
+  binding resolves that identity again; a host that only listens has to call
+  `read(spec)` itself. Do not register them again, or each callback runs twice.
 - Equality priority is local full-state `equals` → global
   `ViewModelConfig.equals` → `identical`, and explicit selector `equals` →
   global `ViewModelConfig.equals` → `==`. The global fallback defaults to
@@ -448,7 +466,7 @@ See `examples/sharing_example.dart` for the complete example.
 - Model each independent functional capability as a ViewModel when it benefits
   from managed lifecycle, state notifications, dependency injection, or reuse.
 - In a ViewModel, `viewModelBinding` is a stable, generation-scoped dependency
-  binding initialized under the construction Zone.
+  binding that is available from the constructor onward.
 - ViewModel-to-ViewModel calls (`read/watch/listen`) establish a parent-owned
   lifecycle edge and mirror the parent's current root bindings.
 - Resolve nested ViewModels through non-caching getters; do not retain them in
@@ -469,13 +487,35 @@ See `examples/sharing_example.dart` for the complete example.
 
 6. Lifecycle and cleanup
 - Lifecycle hooks: `onCreate`, `onBind`, `onUnbind`, `onDispose`.
-- Prefer `addDispose(() { ... })` for subscriptions/controllers/stream cleanup.
+- Prefer `addDispose(() { ... })` for subscriptions/controllers/stream cleanup. It
+  runs immediately when the ViewModel is already disposed, so async setup can
+  register what it opened without checking first.
+- Dependencies can no longer be resolved in `dispose()` or an `addDispose`
+  callback. Put cleanup that needs one in `onDispose(arg)` before
+  `super.onDispose(arg)`. `ViewModel.reset()` rejects every resolution, so a
+  test disposes its bindings first, then recycles an `aliveForever` instance,
+  which outlives them, and only then resets. If it is recycled earlier, an owner
+  that is still alive can create it again.
 - Auto-dispose occurs when handle `bindingIds` becomes empty and `aliveForever` is false.
 
 7. Performance and visibility
-- For route-based pause/resume, register:
-  - `MaterialApp(navigatorObservers: [ViewModel.routeObserver])`
-- Built-in pause providers: route cover, ticker mode, app lifecycle.
+- Widget hosts pause by default while the app is hidden or `TickerMode` is off,
+  and refresh once on return if they missed a change. Flutter turns `TickerMode`
+  off under an opaque route, in an inactive `CupertinoTabScaffold` tab, and in
+  `Visibility(maintainState: true)`. No route observer is needed. A page under a
+  dialog, sheet, or transparent route keeps updating, and so does a visible app
+  without focus. `recycle` refreshes hidden hosts at once.
+- `IndexedStack` and kept-alive `TabBarView` children do not pause on their own.
+  Wrap an `IndexedStack` child in `TickerMode(enabled: index == i, ...)`. A
+  `TabBarView` shows two children while it moves, so there use
+  `enabled: controller.index == i || (controller.animation!.value - i).abs() < 1`
+  inside an `AnimatedBuilder` on `controller.animation`; `isSelected` alone shows
+  stale content during a swipe.
+- To pause under a transparent page route too, use a `PageRoutePauseProvider`. It
+  needs all three steps: `viewModelBinding.addPauseProvider`, `subscribe(route)`
+  in `didChangeDependencies`, and `ViewModel.routeObserver` in
+  `navigatorObservers`. Its class documentation has the full example.
+- `StateViewModelValueWatcher` and `StateViewModelSelector` do not pause.
 - Use `StateViewModelValueWatcher` for selector-level rebuilds; pair it with
   `read`, not `watch`, to avoid duplicate subscriptions and broad rebuilds.
 - Use Flutter's `ValueNotifier` + `ValueListenableBuilder` for widget-local
@@ -488,7 +528,8 @@ See `examples/sharing_example.dart` for the complete example.
 - Configure `ViewModelConfig` when needed:
   - `isLoggingEnabled`
   - `equals` (global equality fallback, default `null`)
-  - `onError` (with `ErrorType.listener` / `ErrorType.lifecycle` / `ErrorType.dispose` / `ErrorType.pauseResume`)
+  - `onError` (with `ErrorType.listener` / `ErrorType.lifecycle` / `ErrorType.dispose` / `ErrorType.pauseResume`);
+    without it, errors go to `FlutterError.reportError`
 - If using `equals: (a, b) => a == b`, ensure state classes implement `==` and `hashCode`.
 
 9. Testing and mocking
@@ -503,6 +544,11 @@ See `examples/sharing_example.dart` for the complete example.
 - Do not retain a ViewModel in a `late`/`final` test field. Use a getter that
   resolves it through the test binding.
 - Always `binding.dispose()` in teardown.
+- Listener and lifecycle errors fail a `testWidgets` test only while its body
+  runs. A plain `test` and code in `tearDown` pass in spite of them, and print
+  nothing if the file declares any `testWidgets`. In every test file, call
+  `ViewModel.reset()` in `setUp` and initialize with an `onError` that forwards to
+  `Zone.current.handleUncaughtError`.
 - For spec override: `spec.setProxy(...)` and `spec.clearProxy()`.
 
 10. Code generation (optional)
@@ -544,7 +590,11 @@ Don't:
 - Use cached APIs as a substitute for spec-based dependency resolution, or
   expect them to create a missing instance.
 - Overuse `aliveForever` for page-scoped state.
-- Forget `ViewModel.routeObserver` when relying on route pause behavior.
+- Resolve an implementation spec through a supertype receiver without writing the
+  type argument, or hand it on as a spec of the supertype; either silently creates
+  a second instance.
+- Register `ViewModel.routeObserver` for the default pause behavior; only an
+  explicitly added `PageRoutePauseProvider` uses it.
 
 ## Response pattern for implementation requests
 

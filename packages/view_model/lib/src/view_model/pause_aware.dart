@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:meta/meta.dart' show internal;
 import 'package:view_model/src/log.dart';
 import 'package:view_model/src/view_model/pause_provider.dart';
 import 'package:view_model/src/view_model/config.dart';
@@ -106,6 +107,11 @@ class PauseAwareController {
     _providerPauseStates[provider] = shouldPause;
     _reevaluatePauseState();
   }
+
+  /// Ends the pause of [provider] before its resume event arrives.
+  @internal
+  void resumeNow(ViewModelBindingPauseProvider provider) =>
+      _handleProviderStateChange(provider, false);
 
   /// Tracks the individual pause state of each provider.
   final Map<ViewModelBindingPauseProvider, bool> _providerPauseStates = {};

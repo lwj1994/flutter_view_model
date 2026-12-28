@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:meta/meta.dart' show internal;
 import 'package:view_model/src/view_model/view_model.dart';
 
 class _ViewModelSpecOverride<S> {
@@ -149,6 +150,17 @@ class ViewModelSpec<T extends ViewModel> extends ViewModelFactory<T>
   @override
   Object get debugSource => _debugSource ?? this;
 
+  List<Object?>? _debugArguments;
+
+  /// Arguments an argument-based spec was called with; null in release mode.
+  @internal
+  List<Object?>? get debugArguments => _debugArguments;
+
+  bool _recordArguments(List<Object?> arguments) {
+    _debugArguments = arguments;
+    return true;
+  }
+
   @override
   Object? key() {
     final proxy = _activeProxy;
@@ -284,13 +296,15 @@ class ViewModelSpecWithArg<VM extends ViewModel, A>
   /// The factory defers building until requested by the binder.
   ViewModelFactory<VM> call(A arg) {
     final spec = _activeProxy ?? this;
-    return ViewModelSpec<VM>(
+    final factory = ViewModelSpec<VM>(
       builder: () => spec.builder(arg),
       key: spec.key?.call(arg),
       tag: spec.tag?.call(arg),
       aliveForever: spec.aliveForever?.call(arg) ?? false,
       debugSource: this,
     );
+    assert(factory._recordArguments([arg]));
+    return factory;
   }
 }
 
@@ -310,13 +324,15 @@ class ViewModelSpecWithArg2<VM extends ViewModel, A, B>
 
   ViewModelFactory<VM> call(A a, B b) {
     final spec = _activeProxy ?? this;
-    return ViewModelSpec<VM>(
+    final factory = ViewModelSpec<VM>(
       builder: () => spec.builder(a, b),
       key: spec.key?.call(a, b),
       tag: spec.tag?.call(a, b),
       aliveForever: spec.aliveForever?.call(a, b) ?? false,
       debugSource: this,
     );
+    assert(factory._recordArguments([a, b]));
+    return factory;
   }
 }
 
@@ -336,13 +352,15 @@ class ViewModelSpecWithArg3<VM extends ViewModel, A, B, C>
 
   ViewModelFactory<VM> call(A a, B b, C c) {
     final spec = _activeProxy ?? this;
-    return ViewModelSpec<VM>(
+    final factory = ViewModelSpec<VM>(
       builder: () => spec.builder(a, b, c),
       key: spec.key?.call(a, b, c),
       tag: spec.tag?.call(a, b, c),
       aliveForever: spec.aliveForever?.call(a, b, c) ?? false,
       debugSource: this,
     );
+    assert(factory._recordArguments([a, b, c]));
+    return factory;
   }
 }
 
@@ -362,13 +380,15 @@ class ViewModelSpecWithArg4<VM extends ViewModel, A, B, C, D>
 
   ViewModelFactory<VM> call(A a, B b, C c, D d) {
     final spec = _activeProxy ?? this;
-    return ViewModelSpec<VM>(
+    final factory = ViewModelSpec<VM>(
       builder: () => spec.builder(a, b, c, d),
       key: spec.key?.call(a, b, c, d),
       tag: spec.tag?.call(a, b, c, d),
       aliveForever: spec.aliveForever?.call(a, b, c, d) ?? false,
       debugSource: this,
     );
+    assert(factory._recordArguments([a, b, c, d]));
+    return factory;
   }
 }
 

@@ -79,12 +79,13 @@ Future<List<ReportedDiagnostic>> analyzeWithDart(String root) async {
 /// Applies every view_model_lint quick fix in [root], round by round.
 ///
 /// Fixes are computed from one analysis of the package. Edits that would
-/// touch the same text, or insert at the same position, are deferred to the
-/// next round so each fix sees the code the previous ones produced.
+/// touch the same text, insert at the same position, or add the same variable
+/// or key are deferred to the next round so each fix sees the code the previous
+/// ones produced.
 Future<FixSummary> fixAll(
   String root, {
   bool apply = true,
-  int maxRounds = 10,
+  int maxRounds = 100,
   DiagnosticSource analyze = analyzeWithDart,
   void Function(AppliedFix fix)? onFix,
 }) async {
@@ -101,6 +102,7 @@ Future<FixSummary> fixAll(
     }
     if (byFile.isEmpty) break;
     final collection = AnalysisContextCollection(includedPaths: [root]);
+    final added = <(Uri, String)>{};
     var changed = false;
     for (final MapEntry(key: path, value: found) in byFile.entries) {
       final AnalysisSession session;
@@ -119,21 +121,22 @@ Future<FixSummary> fixAll(
       final accepted = <SourceEdit>[];
       for (final diagnostic in found) {
         final fix = await _computeFix(unit, library, diagnostic, kinds);
-        if (fix == null || _overlaps(fix.$1, accepted)) continue;
-        accepted.addAll(fix.$1);
+        if (fix == null || _overlaps(fix.edits, accepted)) continue;
+        // The new name is free in the code before this round.
+        final name = fix.name;
+        if (name != null && !added.add((library.element.uri, name))) continue;
+        accepted.addAll(fix.edits);
         final line = unit.lineInfo.getLocation(diagnostic.offset).lineNumber;
-        final applied = AppliedFix(path, line, diagnostic.code, fix.$2);
+        final applied = AppliedFix(path, line, diagnostic.code, fix.title);
         fixes.add(applied);
         onFix?.call(applied);
       }
       if (accepted.isEmpty) continue;
       accepted.sort((a, b) => b.offset.compareTo(a.offset));
-      if (apply) {
-        File(
-          path,
-        ).writeAsStringSync(SourceEdit.applySequence(unit.content, accepted));
-      }
-      changed = true;
+      final content = SourceEdit.applySequence(unit.content, accepted);
+      if (apply) File(path).writeAsStringSync(content);
+      // A fix that changes nothing would come back in every round.
+      changed |= content != unit.content;
     }
     await collection.dispose();
     if (!apply || !changed) break;
@@ -145,8 +148,9 @@ Future<FixSummary> fixAll(
   ]);
 }
 
-/// The edits and title of the first fix that applies to [diagnostic].
-Future<(List<SourceEdit>, String)?> _computeFix(
+/// The first fix that applies to [diagnostic], with the name that only it may
+/// add to the library.
+Future<({List<SourceEdit> edits, String title, String? name})?> _computeFix(
   ResolvedUnitResult unit,
   ResolvedLibraryResult library,
   ReportedDiagnostic diagnostic,
@@ -170,7 +174,7 @@ Future<(List<SourceEdit>, String)?> _computeFix(
     for (var i = 0; i < arguments.length; i++) {
       title = title.replaceAll('{$i}', arguments[i]);
     }
-    return (edits.single.edits, title);
+    return (edits: edits.single.edits, title: title, name: addedName(producer));
   }
   return null;
 }

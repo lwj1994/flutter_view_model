@@ -92,7 +92,15 @@ void main() {
         ),
       ));
 
-      expect(tester.takeException(), isNotNull);
+      expect(
+        tester.takeException(),
+        isA<ViewModelError>().having(
+          (error) => error.toString(),
+          'toString',
+          contains('TestViewModel not found in CachedViewModelBuilder. '
+              'key: non-existent, tag: null'),
+        ),
+      );
     });
   });
 }

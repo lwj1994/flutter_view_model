@@ -19,7 +19,7 @@ class _ConstructionIdentity {
   String get description => isImplicit ? '$type(unkeyed)' : '$type($key)';
 }
 
-class _ConstructionTransaction {
+class ConstructionTransaction {
   final List<void Function()> _rollbacks = [];
   bool _completed = false;
 
@@ -50,16 +50,21 @@ class _ConstructionTransaction {
 }
 
 final List<_ConstructionIdentity> _activeConstructionLineage = [];
-_ConstructionTransaction? _activeConstructionTransaction;
+ConstructionTransaction? _activeConstructionTransaction;
 
-/// Registers cleanup owned by the currently building ViewModel object.
+/// The transaction of the running builder, or null outside of one.
 ///
-/// This is used by resource cleanup controllers and dependency scopes created
-/// from constructors/onCreate. If the enclosing builder throws, their cleanup
-/// callbacks, children and listeners are released before the error escapes.
-void registerViewModelConstructionRollback(void Function() rollback) {
-  _activeConstructionTransaction?.register(rollback);
-}
+/// This is used by resource cleanup controllers and dependency scopes. An
+/// object captures it while it is constructed, and registers its cleanup there
+/// at any time: a transaction that has ended ignores it. If the builder
+/// throws, the callbacks, children and listeners are released before the error
+/// escapes.
+ConstructionTransaction? get activeConstructionTransaction =>
+    _activeConstructionTransaction;
+
+/// Whether a builder of [type] is running.
+bool isConstructingViewModel(Type type) =>
+    _activeConstructionLineage.any((ancestor) => ancestor.type == type);
 
 /// Runs one cache-miss builder in a checked, failure-atomic synchronous
 /// construction context.
@@ -91,7 +96,7 @@ R runInViewModelConstruction<R>({
     );
   }
 
-  final transaction = _ConstructionTransaction();
+  final transaction = ConstructionTransaction();
   final previousTransaction = _activeConstructionTransaction;
   _activeConstructionTransaction = transaction;
   _activeConstructionLineage.add(current);

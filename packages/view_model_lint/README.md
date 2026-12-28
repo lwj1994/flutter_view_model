@@ -28,7 +28,7 @@ dart analyze --fatal-infos --fatal-warnings
 Use this command in CI as well. With this workstation's aliases, run
 `zsh -ic 'fd analyze --fatal-infos --fatal-warnings'`. Avoid targeting only
 `lib` or `test`: on the verified Dart 3.11 toolchain that invocation can skip
-loading the package-root plugin. Ten diagnostics are enabled as warnings;
+loading the package-root plugin. Eleven diagnostics are enabled as warnings;
 `view_model_cached_lookup` is an opt-in info.
 
 ## Rules
@@ -44,6 +44,7 @@ See [RULES.md](RULES.md) for good and bad examples of every rule.
 | `view_model_listen_in_build` | `listen`, `listenState`, or `listenStateSelect` runs in `build`, `didUpdateWidget`, `didChangeDependencies`, a binding's `onUpdate`, or a getter. Bindings do not deduplicate listeners, so each run adds one. Register once in `initState` or `onCreate`. |
 | `view_model_instance_handoff` | A constructor parameter has a ViewModel type, so a resolved instance is handed to another owner. Pass a spec, key, or plain data and resolve through the receiver's binding. |
 | `view_model_identity_collision` | One binding resolves the same VM type through two different unkeyed specs, or through one unkeyed parameterized spec with different arguments. Every such resolution returns the first instance. Add a key that identifies each instance. |
+| `view_model_spec_type_mismatch` | A `read`, `watch`, `listen*`, or `ViewModelBuilder` call resolves another type than its spec declares, usually because an omitted type argument was inferred from an interface-typed receiver. The type is part of instance identity, so the call gets a different instance. Write the spec's type at the call, or declare the spec as the interface. The rule also reports where a spec is handed on as a spec of a supertype, for example `Badge(spec: authSpec)` for a `ViewModelFactory<AuthService>` parameter. |
 | `view_model_selector_with_watch` | `StateViewModelValueWatcher` receives a VM resolved by a `watch` variant, so every notification also rebuilds the owner. Resolve it with `read`. |
 | `view_model_undisposed_binding` | A created `ViewModelBinding` is a temporary or is stored in a local variable or instance field that is never disposed and never handed to another owner. A binding held by a top-level variable or static field is an app-wide owner and is not reported. Call `dispose()`, for example in `tearDown` or `addTearDown`. |
 | `view_model_temporary_spec` | A spec (`ViewModelSpec`, `ViewModelSpec.arg`, `ViewModelProvider`) is constructed anywhere other than the initializer of a top-level variable or static field, for example inline at a `read`/`watch` call, in a local variable or instance field, or in a non-generic function. A temporary spec is rebuilt on every evaluation and cannot be replaced by `setProxy`. Declare it once as a top-level or static final. A custom `ViewModelFactory` resolves by its own `key()` and may be constructed at the call. |
@@ -71,17 +72,27 @@ upgrading; that diagnostic is no longer registered.
 
 ## Quick fixes
 
-Four diagnostics offer a quick fix from the IDE lightbulb:
+Five diagnostics offer a quick fix from the IDE lightbulb:
 
 | Diagnostic | Fix |
 | --- | --- |
-| `view_model_cached_instance` | Turns a `final` or `late final` field, or a top-level variable, initialized by a resolution into a getter. |
-| `view_model_alive_forever_key` | Adds a key named after the spec variable, such as `'auth'` for `authSpec` or `(arg) => ('userCache', arg)` for a parameterized spec, or replaces a literal `null` key. |
+| `view_model_cached_instance` | Turns a `final` or `late final` field, or a top-level variable, initialized by a resolution into a getter, if every access finds the same instance. |
+| `view_model_alive_forever_key` | Adds a key named after the spec variable, such as `'auth'` for `authSpec` or `(arg) => ('userCache', arg)` for a parameterized spec, or replaces a literal `null` key. The key is unique among the specs of that type in the library. |
+| `view_model_spec_type_mismatch` | Writes the type the spec declares as the type argument of the call. Not offered where a spec is only handed on. |
 | `view_model_selector_with_watch` | Changes a direct `watch` variant passed to the watcher into its `read` counterpart. |
-| `view_model_temporary_spec` | Makes an instance-field spec `static`, or moves a spec that captures nothing from its scope into a private top-level `final`. |
+| `view_model_temporary_spec` | Makes an instance-field spec `static` if only its own class uses it, or moves a spec that does not depend on its place into a private top-level `final` of the same type. |
 
 A fix is offered only where the edit is safe; other occurrences still need a
 manual change.
+
+The fix for `view_model_spec_type_mismatch` changes which instance the call
+gets. Owners that use the interface, through a cached lookup or a spec that is
+handed on, do not follow it, and cached lookups are not reported. For a service
+used through its interface, declare the spec as the interface before you run the
+fixes. Replacing a type argument that is already written can also narrow a type
+that is inferred from the call, such as that of a list literal. The code can
+then stop compiling, or throw a type error when another implementation is stored
+there. Write that type explicitly, for example `<AuthService>[...]`.
 
 `dart fix` cannot apply analyzer plugin fixes, so the package ships a batch
 command. Run it from the consuming package root:
@@ -96,10 +107,10 @@ view_model_lint_fix             # apply them
 `PATH`; for a local checkout, activate it with
 `dart pub global activate --source path <path to view_model_lint>`. The command
 reads diagnostics from `dart analyze`, so disabled rules and ignore comments are
-respected. It applies the fixes in rounds: edits that touch the same code wait
-for the next round, and `--dry-run` lists only the first round. It then reports
-how many diagnostics still need a manual change. Review the diff, then run
-`dart format`.
+respected. It applies the fixes in rounds: edits that touch the same code, or
+that need the same variable name or key, wait for the next round, and
+`--dry-run` lists only the first round. It then reports how many diagnostics
+still need a manual change. Review the diff, then run `dart format`.
 
 ## Analysis boundaries
 
@@ -123,8 +134,27 @@ its own binding, or through one binding variable. It reads the spec declaration,
 including imported specs, and stays silent when the key is set or unknown. An
 argument varies when it reads a variable declared in an enclosing loop or
 closure, or a parameter of the enclosing method other than `build`. Otherwise
-arguments are compared by source text. `view_model_selector_with_watch` follows
-final variables and single-expression getters in the current library.
+arguments are compared by source text. It does not compare specs that an
+expression chooses between, such as `read(flag ? a : b)`; give those distinct
+keys. `view_model_selector_with_watch` follows final variables and
+single-expression getters in the current library.
+
+`view_model_spec_type_mismatch` compares the written or inferred type argument
+of a call with the one its spec declares. It says nothing when they match, so
+type arguments can stay implicit, and it cannot check cached lookups, which have
+no spec. A spec that loses its type before the call is reported where that
+happens: an argument, a typed or overriding variable, an assignment, a cast, or
+a return value, including each branch of `?:`, `??`, and a switch expression. A
+spec constructed in place is skipped, because nothing else can resolve it, and so
+is one handed on as `ViewModel`, because resolving that throws. The rule does not
+see:
+
+- a getter, `this.spec`, or `super.spec` that declares a narrower type than the
+  member it overrides or sets;
+- `widget.spec` in a `State<Badge>` that omits the type argument of its widget;
+- a default parameter value, a `yield`, an element of a collection or record, or
+  the result of a closure.
+
 `view_model_temporary_spec` also accepts a generic top-level function or static
 method whose body only returns the spec, because Dart has no generic variables;
 this is the form `@GenSpec` generates for generic ViewModels. A replacement

@@ -5,8 +5,6 @@ import 'package:view_model/src/get_instance/manager.dart';
 import 'package:view_model/src/get_instance/store.dart';
 import 'package:view_model/src/view_model/binding_zone.dart';
 import 'package:view_model/src/view_model/model.dart' as legacy_model;
-import 'package:view_model/src/view_model/pause_aware.dart';
-import 'package:view_model/src/view_model/state_store.dart';
 import 'package:view_model/view_model.dart';
 
 class _Vm with ViewModel {
@@ -58,6 +56,11 @@ class _Vm with ViewModel {
     super.dispose();
     disposed?.call();
   }
+}
+
+class _StateVm extends StateViewModel<int> {
+  _StateVm() : super(state: 0);
+  void set(int value) => setState(value);
 }
 
 class _Owner<T extends ViewModel> extends ViewModelBinding {
@@ -156,9 +159,11 @@ class _Resource implements InstanceLifeCycle {
 void main() {
   final errors = <(Object, ErrorType)>[];
   late DebugPrintCallback originalPrint;
+  late FlutterExceptionHandler? originalFlutterError;
   setUp(() {
     ViewModel.reset();
     originalPrint = debugPrint;
+    originalFlutterError = FlutterError.onError;
     errors.clear();
     ViewModel.initialize(
         config: ViewModelConfig(
@@ -167,6 +172,7 @@ void main() {
   });
   tearDown(() {
     debugPrint = originalPrint;
+    FlutterError.onError = originalFlutterError;
     ViewModel.reset();
   });
   // A failed error sink must not bypass the enclosing cleanup boundary.
@@ -178,6 +184,7 @@ void main() {
         if (failures > 0) throw StateError('error handler failed');
       },
     ));
+    FlutterError.onError = (_) => throw StateError('framework sink failed');
     debugPrint = (message, {wrapWidth}) {
       if (failures-- > 0) throw StateError('log sink failed');
     };
@@ -245,6 +252,26 @@ void main() {
         [ErrorType.lifecycle, ErrorType.lifecycle, ErrorType.dispose]);
   });
 
+  test('a failing listener error sink does not stop later state events', () {
+    failErrorReporting(1);
+    final owner = _Owner(ViewModelSpec<_StateVm>(builder: _StateVm.new));
+    addTearDown(owner.dispose);
+    final states = <int>[];
+    owner.vm.listenState(onChanged: (_, state) {
+      states.add(state);
+      if (state == 1) throw StateError('listener failed');
+    });
+
+    owner.vm.set(1);
+    owner.vm.set(2);
+
+    expect(states, [1, 2]);
+    expect(errors.map((e) => e.$1.toString()), [
+      contains('listener failed'),
+      contains('log sink failed'),
+    ]);
+  });
+
   test('a failing resource error sink does not skip ViewModel disposal', () {
     failErrorReporting(1);
     var disposed = false;
@@ -261,6 +288,7 @@ void main() {
       contains('resource cleanup'),
       contains('log sink failed'),
     ]);
+    expect(errors.map((e) => e.$2), everyElement(ErrorType.dispose));
   });
 
   for (final boundary in ['dependency listener', 'owner handler']) {
@@ -317,6 +345,7 @@ void main() {
     owner.dispose();
     expect(disposed, isTrue);
     expect(errors.single.$1.toString(), contains('pause controller cleanup'));
+    expect(errors.single.$2, ErrorType.dispose);
   });
 
   test('instance cleanup reporting failures do not escape binding disposal',
@@ -436,7 +465,11 @@ void main() {
     expect(store.dispose, returnsNormally);
     expect(secondDisposed, isTrue);
     expect(store.isEmpty, isTrue);
-    expect(errors.last.$1.toString(), contains('log sink failed'));
+    expect(errors.map((e) => e.$1.toString()), [
+      contains('first'),
+      contains('log sink failed'),
+    ]);
+    expect(errors.map((e) => e.$2), everyElement(ErrorType.dispose));
   });
 
   test('controller can acquire newest instance without a factory', () {

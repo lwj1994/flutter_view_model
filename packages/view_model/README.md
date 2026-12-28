@@ -30,9 +30,10 @@ or business package (Dart 3.13 / Flutter 3.47+). It checks potential dependency
 cycles, stored resolved VMs, missing keys for `aliveForever`, unmanaged
 construction, listeners registered in `build` or getters, VMs passed through
 constructors, unkeyed identity collisions, selectors fed by `watch`, undisposed
-bindings, and specs that are not top-level or static variables. Parameterized
-specs may omit `key` without a warning unless one binding resolves them with
-different arguments; `aliveForever` still requires an explicit key.
+bindings, specs that are not top-level or static variables, and calls that
+resolve another type than the spec declares. Parameterized specs may omit `key`
+without a warning unless one binding resolves them with different arguments;
+`aliveForever` still requires an explicit key.
 
 Add the published plugin to the consuming package's root `analysis_options.yaml`:
 
@@ -124,9 +125,11 @@ an asynchronous one notifies after successful completion.
 
 <a id="viewmodelbinding---viewmodel-execution-framework"></a>
 
-A plain host can also `watch` and override `onUpdate()` to request a refresh.
-Use explicit listeners for business reactions, as described below. Always
-call `dispose()` when a plain host's ownership ends.
+A plain host can also `watch` and override `onUpdate()`. It runs once after a
+synchronous change has reached every listener, so it does not read half-updated
+values. It runs again if the `onUpdate` of another host then changes something
+it watches. Use explicit listeners to react to each individual change, as
+described below. Always call `dispose()` when a plain host's ownership ends.
 
 ## Flutter adapts the same binding
 
@@ -165,6 +168,41 @@ the binding when the `State` is disposed. Business logic stays in the module.
 Neither instance ownership nor subscriptions are inferred anew from each
 `build`: repeated `watch` calls do not add duplicate subscriptions, and
 omitting a `watch` from a later build does not unsubscribe it.
+
+A notification does not rebuild a hidden host. Both widget mixins pause
+refreshes while the app is hidden or Flutter has turned `TickerMode` off for
+that subtree, and catch up with one refresh on return if something changed.
+Flutter turns it off for a page covered by an opaque route, an inactive
+`CupertinoTabScaffold` tab, and `Visibility(maintainState: true)`, so no route
+observer is needed. A page that stays visible under a dialog, sheet, or
+transparent route keeps updating, and so does a visible app without focus, such
+as a desktop window in the background. `recycle` refreshes hidden hosts at once,
+so that they resolve the replacement. `StateViewModelValueWatcher` and
+`StateViewModelSelector` listen to the state themselves and do not pause.
+
+`IndexedStack` and kept-alive `TabBarView` children are not paused on their own.
+In an `IndexedStack`, wrap each child in `TickerMode(enabled: index == i, ...)`.
+A `TabBarView` shows two children while it moves, so a child has to be enabled
+as soon as it comes into view:
+
+```dart
+AnimatedBuilder(
+  animation: controller.animation!,
+  builder: (context, child) => TickerMode(
+    enabled: controller.index == i ||
+        (controller.animation!.value - i).abs() < 1,
+    child: child!,
+  ),
+  child: tabs[i],
+)
+```
+
+To pause under a transparent page route as well, use a `PageRoutePauseProvider`.
+Add it with `viewModelBinding.addPauseProvider`, call its `subscribe(route)` in
+`didChangeDependencies`, and register `ViewModel.routeObserver` in
+`navigatorObservers`; without all three it never pauses. The
+[class documentation](https://pub.dev/documentation/view_model/latest/view_model/PageRoutePauseProvider-class.html)
+has a complete example.
 
 ## Compose modules through ownership
 
@@ -243,6 +281,26 @@ A spec object, constructor arguments, the builder's runtime result type, and
 again. Each parent generation is a separate binding scope, so using the same
 unkeyed spec in two parents does not share a child.
 
+`T` is the type argument of the call. When it is omitted, Dart infers it from
+the receiver before it looks at the spec, so a getter typed as an interface
+resolves the interface, not the implementation the spec declares:
+
+```dart
+final authSpec = ViewModelSpec<AuthServiceImpl>(
+  builder: AuthServiceImpl.new,
+  key: 'auth',
+);
+
+// Resolves AuthService: a second instance next to the shared AuthServiceImpl.
+AuthService get auth => viewModelBinding.read(authSpec);
+```
+
+Write `read<AuthServiceImpl>(authSpec)`, or declare the spec as
+`ViewModelSpec<AuthService>` so that every owner resolves the interface.
+Passing `authSpec` to a parameter typed `ViewModelFactory<AuthService>` has the
+same effect: the receiver resolves `AuthService`. `view_model_lint` reports both
+as `view_model_spec_type_mismatch`.
+
 To share the counter between independent owners, give its spec an explicit
 key:
 
@@ -256,7 +314,8 @@ final sharedCounterSpec = ViewModelSpec<CounterViewModel>(
 Every owner resolves `sharedCounterSpec` through its own `read` or `watch`.
 The counter remains alive until the last owner leaves. For parameterized
 specs, include the entity's identity in the key; different arguments with an
-unchanged key reuse the first-created instance.
+unchanged key reuse the first-created instance. Debug builds warn when an
+unkeyed spec is called again with a different plain value, such as another ID.
 
 ## Ownership and subscriptions are independent
 
@@ -273,20 +332,31 @@ previously resolved keys.
 
 Business reactions use `listen`, `listenState`, or `listenStateSelect`.
 Register them once during initialization, not in a getter or `build`.
-Binding-owned listeners are cleaned up with the binding.
+Binding-owned listeners are cleaned up with the binding. After `recycle`, they
+continue on the replacement once the same binding resolves that identity again;
+a host that only listens has to call `read(spec)` to follow it. Do not register
+them again after a `recycle`, or each callback runs twice.
 
 In a diamond, a change can reach the same parent along two dependency paths.
 Both paths must be delivered: business listeners can see intermediate values
 and the later value. A synchronous propagation transaction coalesces root
-`onUpdate` refresh requests, not business notifications. `onUpdate` requests a
-refresh at the first event; it is not an end-of-transaction business callback.
-Microtask and `Future` notifications start new transactions. Reentrant state
-transitions are delivered in transition order.
+`onUpdate` refreshes, not business notifications: each root refreshes once,
+after every notification has been delivered, and again only if another root's
+`onUpdate` changes state it watches. Microtask and `Future` notifications start
+new transactions. Reentrant state transitions are delivered in transition order.
 
 ## Lifecycle boundaries
 
 - Ordinary instances use automatic disposal. Register owned resources with
-  `addDispose`, for example `addDispose(subscription.cancel)`.
+  `addDispose`, for example `addDispose(subscription.cancel)`. A callback
+  registered after disposal runs immediately, so late async setup does not leak.
+  Cleanup that needs a dependency belongs in `onDispose(arg)` before
+  `super.onDispose(arg)`; afterwards dependencies can no longer be resolved.
+  During `ViewModel.reset()` nothing can be resolved, so dispose the binding
+  before resetting in a test. An `aliveForever` instance outlives its binding.
+  `recycle` it between the two, for example with
+  `binding.recycle(ViewModel.readCached<Session>(key: 'session'))`. If it is
+  recycled earlier, an owner that is still alive can create it again.
 - Hooks are `onCreate`, `onBind`, `onUnbind`, and `onDispose`. For each binding
   ID, its first ownership source triggers `onBind`; its last triggers
   `onUnbind`.
@@ -296,6 +366,11 @@ transitions are delivered in transition order.
 - `recycle(vm)` forcibly disposes that generation for **all owners**. The next
   getter-based resolution can create a new generation and dependency scope.
   `ViewModel.reset()` clears the whole runtime, including retained instances.
+- An error thrown by a listener, hook, or cleanup callback does not stop the
+  others. The exception is an `onDispose` that throws before
+  `super.onDispose(arg)`: the remaining cleanup of that ViewModel is skipped.
+  Errors go to `ViewModelConfig.onError`, or to `FlutterError.reportError` when
+  no handler is set, so crash reporters receive them.
 
 These are lifetime controls. Normal module composition needs only a spec and
 an owning binding.
@@ -325,6 +400,25 @@ configuration are process-global:
 
 ```sh
 flutter test --concurrency=1
+```
+
+Listener and lifecycle errors fail a `testWidgets` test only while its body
+runs. A plain `test` and code in `tearDown` pass in spite of them, and print
+nothing if the file declares any `testWidgets`. Forward the errors in every test
+file, so that they always fail the test:
+
+```dart
+import 'dart:async';
+
+setUp(() {
+  ViewModel.reset();
+  ViewModel.initialize(
+    config: ViewModelConfig(
+      onError: (error, stack, type) => Zone.current
+          .handleUncaughtError(error, stack ?? StackTrace.current),
+    ),
+  );
+});
 ```
 
 ## Reference

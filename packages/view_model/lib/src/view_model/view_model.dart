@@ -35,6 +35,44 @@ import 'package:view_model/src/view_model/update_transaction.dart';
 import 'package:view_model/src/view_model/binding_zone.dart';
 import 'state_store.dart';
 
+/// Listeners in registration order, with constant-time liveness checks.
+///
+/// Dispatch iterates a snapshot and must skip callbacks removed meanwhile.
+/// Counting registrations answers that without scanning the list, and keeps
+/// duplicates of one callback independent.
+class _ListenerList<F extends Function> {
+  final List<F> _ordered = [];
+  final Map<F, int> _registrations = HashMap();
+
+  bool get isNotEmpty => _ordered.isNotEmpty;
+
+  bool contains(F listener) => _registrations.containsKey(listener);
+
+  List<F> snapshot() => List.of(_ordered);
+
+  void add(F listener) {
+    _ordered.add(listener);
+    _registrations[listener] = (_registrations[listener] ?? 0) + 1;
+  }
+
+  /// Removes one registration; remaining duplicates stay active.
+  void remove(F listener) {
+    final count = _registrations[listener];
+    if (count == null) return;
+    _ordered.remove(listener);
+    if (count == 1) {
+      _registrations.remove(listener);
+    } else {
+      _registrations[listener] = count - 1;
+    }
+  }
+
+  void clear() {
+    _ordered.clear();
+    _registrations.clear();
+  }
+}
+
 /// A ViewModel implementation that extends Flutter's [ChangeNotifier].
 ///
 /// This class provides compatibility with existing Flutter code that uses
@@ -101,11 +139,17 @@ mixin class ViewModel
         'Cannot resolve dependencies from a disposed $runtimeType.',
       );
     }
-    final binding = _dependencyBinding ??= ViewModelDependencyBinding(
-      parent: this,
-      parentHandler: refHandler,
-      onDependencyUpdate: _handleDependencyUpdate,
-    );
+    var binding = _dependencyBinding;
+    if (binding == null) {
+      binding = _dependencyBinding = ViewModelDependencyBinding(
+        parent: this,
+        parentHandler: refHandler,
+        onDependencyUpdate: _handleDependencyUpdate,
+      );
+      // Only a failure of its own builder ends this scope. The builder that
+      // runs now can belong to a ViewModel that merely uses this one.
+      _construction?.register(binding.dispose);
+    }
     // Accessing a dependency scope is enough to make the virtual binding
     // visible in DevTools, even before it resolves its first child.
     if (kDebugMode) {
@@ -302,12 +346,7 @@ mixin class ViewModel
     _viewModelLifecycles.remove(value);
   }
 
-  final List<VoidCallback> _listeners = [];
-
-  /// Mirrors [_listeners] membership for O(1) liveness checks inside
-  /// [notifyListeners]. Kept in sync at every mutation site; the list itself
-  /// stays the source of truth for iteration order and duplicates.
-  final Set<VoidCallback> _listenerSet = {};
+  final _listeners = _ListenerList<VoidCallback>();
   static ViewModelConfig _config = ViewModelConfig();
 
   /// Gets the current ViewModel configuration.
@@ -317,6 +356,7 @@ mixin class ViewModel
   static ViewModelConfig get config => _config;
 
   final _autoDisposeController = AutoDisposeController();
+  final _construction = activeConstructionTransaction;
   ViewModelDependencyBinding? _dependencyBinding;
 
   @internal
@@ -359,7 +399,6 @@ mixin class ViewModel
   @override
   void addListener(VoidCallback listener) {
     _listeners.add(listener);
-    _listenerSet.add(listener);
   }
 
   /// Removes a listener from this ViewModel.
@@ -371,10 +410,6 @@ mixin class ViewModel
   @override
   void removeListener(VoidCallback listener) {
     _listeners.remove(listener);
-    // Removing one registration must not silence remaining duplicates.
-    if (!_listeners.contains(listener)) {
-      _listenerSet.remove(listener);
-    }
   }
 
   /// Adds a dispose callback that will be executed when this ViewModel is
@@ -383,6 +418,15 @@ mixin class ViewModel
   /// This is useful for cleaning up resources like streams, timers, or other
   /// subscriptions that need to be disposed when the ViewModel is no
   /// longer needed.
+  ///
+  /// If this ViewModel is already disposed, [block] runs immediately. Async
+  /// setup that finishes after disposal can therefore still register the
+  /// resource it opened.
+  ///
+  /// Dependencies can no longer be resolved when [block] runs. For cleanup that
+  /// needs one, override [onDispose] and use it before `super.onDispose(arg)`.
+  /// [ViewModel.reset] rejects that resolution too, so dispose the owning
+  /// binding first, and then recycle an instance that outlives it.
   ///
   /// Parameters:
   /// - [block]: The cleanup function to execute on disposal
@@ -401,6 +445,8 @@ mixin class ViewModel
   @protected
   void addDispose(Function() block) {
     _autoDisposeController.addDispose(block);
+    // The earlier callbacks have already run, so this runs only the new one.
+    if (_isDisposed) _autoDisposeController.dispose();
   }
 
   /// Adds a listener to this ViewModel that will be called when
@@ -421,13 +467,7 @@ mixin class ViewModel
   /// ```
   Function() listen({required VoidCallback onChanged}) {
     _listeners.add(onChanged);
-    _listenerSet.add(onChanged);
-    return () {
-      _listeners.remove(onChanged);
-      if (!_listeners.contains(onChanged)) {
-        _listenerSet.remove(onChanged);
-      }
-    };
+    return () => _listeners.remove(onChanged);
   }
 
   /// Notifies all registered listeners that this ViewModel has changed.
@@ -437,18 +477,17 @@ mixin class ViewModel
   ///
   /// Any exceptions thrown by listeners are caught and handled via the
   /// global [ViewModelConfig.onError] callback. If no custom handler
-  /// is provided, errors are logged. This prevents one listener from
-  /// affecting others.
+  /// is provided, they go to [FlutterError.reportError]. This prevents one
+  /// listener from affecting others.
   void notifyListeners() {
     if (_isDisposed) {
       viewModelLog("$runtimeType: notifyListeners after Disposed");
       return;
     }
     runInViewModelUpdateTransaction(() {
-      final listeners = List<VoidCallback>.of(_listeners);
-      for (final element in listeners) {
-        // O(1) liveness check: skip listeners removed mid-notification.
-        if (!_listenerSet.contains(element)) continue;
+      for (final element in _listeners.snapshot()) {
+        // Skip listeners removed mid-notification.
+        if (!_listeners.contains(element)) continue;
         try {
           element.call();
         } catch (e, stack) {
@@ -639,7 +678,6 @@ mixin class ViewModel
   @mustCallSuper
   void dispose() {
     _listeners.clear();
-    _listenerSet.clear();
   }
 }
 
@@ -669,7 +707,7 @@ mixin class ViewModel
 /// ```
 abstract class StateViewModel<T> with ViewModel {
   late final ViewModelStateStore<T> _store;
-  final List<void Function(T previous, T state)> _stateListeners = [];
+  final _stateListeners = _ListenerList<void Function(T previous, T state)>();
   final Queue<DiffState<T>> _pendingStateEvents = Queue();
   bool _dispatchingStateEvents = false;
 
@@ -701,9 +739,7 @@ abstract class StateViewModel<T> with ViewModel {
     required void Function(T previous, T state) onChanged,
   }) {
     _stateListeners.add(onChanged);
-    return () {
-      _stateListeners.remove(onChanged);
-    };
+    return () => _stateListeners.remove(onChanged);
   }
 
   /// Adds a listener for a selected property derived from the state.
@@ -754,9 +790,7 @@ abstract class StateViewModel<T> with ViewModel {
       }
     };
     _stateListeners.add(wrapper);
-    return () {
-      _stateListeners.remove(wrapper);
-    };
+    return () => _stateListeners.remove(wrapper);
   }
 
   late final T initState;
@@ -799,22 +833,21 @@ abstract class StateViewModel<T> with ViewModel {
     if (_isDisposed) return;
     _pendingStateEvents.addLast(event);
     if (_dispatchingStateEvents) return;
-    _dispatchingStateEvents = true;
-    try {
-      // Reentrant events drain after the current notification returns. Keep
-      // the whole drain in one transaction so root refreshes stay coalesced
-      // while state events and business notifications are delivered in full.
-      runInViewModelUpdateTransaction(() {
+    // Reentrant events drain after the current notification returns. Keep
+    // the whole drain in one transaction so root refreshes stay coalesced
+    // while state events and business notifications are delivered in full.
+    // Root refreshes run when the transaction ends, so the drain must already
+    // be closed by then: a state they set needs a drain of its own.
+    runInViewModelUpdateTransaction(() {
+      _dispatchingStateEvents = true;
+      try {
         while (_pendingStateEvents.isNotEmpty && !_isDisposed) {
           final current = _pendingStateEvents.removeFirst();
-          final stateListeners = List<void Function(T previous, T state)>.of(
-            _stateListeners,
-          );
           // A dispatched event is always a real setState transition, so a
           // previous state exists. The cast preserves a nullable T, where null
           // is a valid previous state.
           final previous = current.previousState as T;
-          for (final element in stateListeners) {
+          for (final element in _stateListeners.snapshot()) {
             if (_isDisposed) break;
             if (!_stateListeners.contains(element)) continue;
             try {
@@ -832,11 +865,11 @@ abstract class StateViewModel<T> with ViewModel {
             super.notifyListeners();
           }
         }
-      });
-    } finally {
-      _dispatchingStateEvents = false;
-      _pendingStateEvents.clear();
-    }
+      } finally {
+        _dispatchingStateEvents = false;
+        _pendingStateEvents.clear();
+      }
+    });
   }
 
   /// Removes a state-specific listener.
@@ -887,8 +920,8 @@ abstract class StateViewModel<T> with ViewModel {
   /// Called when an error occurs during state operations.
   ///
   /// Override this method to provide custom error handling.
-  /// By default, errors are reported via [ViewModelConfig.onError]
-  /// or logged using [viewModelLog].
+  /// By default, errors are reported via [ViewModelConfig.onError], or
+  /// [FlutterError.reportError] when no handler is configured.
   ///
   /// Parameters:
   /// - [e]: The error that occurred
@@ -920,8 +953,6 @@ abstract class StateViewModel<T> with ViewModel {
   void dispose() {
     _store.dispose();
     _pendingStateEvents.clear();
-    _listeners.clear();
-    _listenerSet.clear();
     _stateListeners.clear();
     super.dispose();
   }
@@ -937,7 +968,7 @@ class AutoDisposeController {
     // The ViewModel constructor may fail before a handle can own its cleanup.
     // A successful construction commits this registration; normal disposal
     // still owns the callbacks retained below.
-    registerViewModelConstructionRollback(dispose);
+    activeConstructionTransaction?.register(dispose);
   }
 
   final _disposeSet = <Function()>[];
@@ -954,8 +985,8 @@ class AutoDisposeController {
   ///
   /// Any exceptions thrown by disposal callbacks are caught and handled via
   /// the global [ViewModelConfig.onError] callback. If no custom
-  /// handler is provided, errors are logged. This prevents one callback from
-  /// affecting others.
+  /// handler is provided, they go to [FlutterError.reportError]. This prevents
+  /// one callback from affecting others.
   void dispose() {
     // A failed build can roll back after untracked-instance disposal has
     // already run. Clear first so repeated or reentrant disposal is harmless.

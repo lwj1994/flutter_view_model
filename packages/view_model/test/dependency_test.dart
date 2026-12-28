@@ -1,69 +1,39 @@
 // @author luwenjie on 2025/1/16 10:00:00
 
-/// Tests for ViewModel dependency injection functionality.
-///
-/// This file contains comprehensive tests for the dependency injection system
-/// including circular dependency detection, dependency context management,
-/// and ViewModel dependency access methods.
+/// Tests for ViewModels that use other ViewModels inside a widget tree.
 library;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:view_model/src/view_model/spec.dart';
-import 'package:view_model/src/view_model/state_store.dart';
-import 'package:view_model/src/view_model/view_model.dart';
+import 'package:view_model/view_model.dart';
+
+final _authSpec = ViewModelSpec<AuthViewModel>(
+  key: 'auth',
+  builder: AuthViewModel.new,
+);
+final _settingsSpec = ViewModelSpec<SettingsViewModel>(
+  key: 'settings',
+  builder: SettingsViewModel.new,
+);
+final _profileSpec = ViewModelSpec<UserProfileViewModel>(
+  key: 'profile',
+  builder: UserProfileViewModel.new,
+);
+final _dashboardSpec = ViewModelSpec<DashboardViewModel>(
+  builder: DashboardViewModel.new,
+);
 
 /// Test ViewModel for authentication functionality
 class AuthViewModel with ViewModel {
-  bool _isAuthenticated = false;
   String? _currentUser;
 
-  bool get isAuthenticated => _isAuthenticated;
+  bool get isAuthenticated => _currentUser != null;
 
-  String? get currentUser => _currentUser;
+  String get currentUser => _currentUser ?? 'Guest';
 
   void login(String username) {
-    _isAuthenticated = true;
     _currentUser = username;
     notifyListeners();
-  }
-
-  void logout() {
-    _isAuthenticated = false;
-    _currentUser = null;
-    notifyListeners();
-  }
-}
-
-/// Test ViewModel for user profile functionality
-class UserProfileViewModel with ViewModel {
-  AuthViewModel? _authViewModel;
-  String _profileData = 'No profile data';
-
-  String get profileData => _profileData;
-
-  String get userName {
-    _authViewModel ??= viewModelBinding.read<AuthViewModel>(
-      ViewModelSpec<AuthViewModel>(builder: () => AuthViewModel()),
-    );
-    return _authViewModel!.currentUser ?? 'Guest';
-  }
-
-  bool get isLoggedIn {
-    _authViewModel ??= viewModelBinding.read<AuthViewModel>(
-      ViewModelSpec<AuthViewModel>(builder: () => AuthViewModel()),
-    );
-    return _authViewModel!.isAuthenticated;
-  }
-
-  void updateProfile(String data) {
-    _authViewModel ??= viewModelBinding.read<AuthViewModel>(
-      ViewModelSpec<AuthViewModel>(builder: () => AuthViewModel()),
-    );
-    if (_authViewModel!.isAuthenticated) {
-      _profileData = data;
-      notifyListeners();
-    }
   }
 }
 
@@ -79,80 +49,92 @@ class SettingsViewModel with ViewModel {
   }
 }
 
-/// Test ViewModel that depends on multiple other ViewModels
-class DashboardViewModel with ViewModel {
-  AuthViewModel? _authViewModel;
-  SettingsViewModel? _settingsViewModel;
-  String _status = 'Ready';
+/// Test ViewModel that reads its dependency
+class UserProfileViewModel with ViewModel {
+  AuthViewModel get _auth => viewModelBinding.read(_authSpec);
 
-  String get welcomeMessage {
-    _authViewModel ??= viewModelBinding.read<AuthViewModel>(
-      ViewModelSpec<AuthViewModel>(builder: () => AuthViewModel()),
-    );
-    _settingsViewModel ??= viewModelBinding.read<SettingsViewModel>(
-      ViewModelSpec<SettingsViewModel>(builder: () => SettingsViewModel()),
-    );
-    final user = _authViewModel!.currentUser ?? 'Guest';
-    final theme = _settingsViewModel!.theme;
-    return 'Welcome $user! Theme: $theme';
-  }
+  String _data = 'No profile data';
 
-  String get status => _status;
+  String get summary => '${_auth.currentUser}: $_data';
 
-  void updateStatus(String newStatus) {
-    _status = newStatus;
+  void updateProfile(String data) {
+    if (!_auth.isAuthenticated) return;
+    _data = data;
     notifyListeners();
   }
 }
 
-/// Test ViewModel that creates circular dependency (for testing)
-class CircularViewModel1 with ViewModel {
-  late final CircularViewModel2 _dependency;
+/// Test ViewModel that watches multiple other ViewModels
+class DashboardViewModel with ViewModel {
+  AuthViewModel get _auth => viewModelBinding.watch(_authSpec);
+  SettingsViewModel get _settings => viewModelBinding.watch(_settingsSpec);
 
-  void initializeDependencies() {
-    _dependency = viewModelBinding.readCached<CircularViewModel2>();
-  }
-}
-
-/// Test ViewModel that creates circular dependency (for testing)
-class CircularViewModel2 with ViewModel {
-  late final CircularViewModel1 _dependency;
-
-  void initializeDependencies() {
-    _dependency = viewModelBinding.readCached<CircularViewModel1>();
-  }
+  String get welcomeMessage =>
+      'Welcome ${_auth.currentUser}! Theme: ${_settings.theme}';
 }
 
 void main() {
+  late ViewModelBinding binding;
+
+  AuthViewModel auth() => binding.read(_authSpec);
+
+  setUp(() {
+    ViewModel.reset();
+    binding = ViewModelBinding();
+  });
+
+  tearDown(() => binding.dispose());
+
   group('ViewModel Dependency Access Tests', () {
     testWidgets('should read dependency successfully through widget context',
         (tester) async {
+      await tester.pumpWidget(const MaterialApp(home: TestDependencyWidget()));
+      expect(find.text('Guest: No profile data'), findsOneWidget);
+      final profile = binding.read(_profileSpec);
+
+      profile.updateProfile('Ignored for guests');
+      auth().login('Alice');
+      await tester.pump();
+
+      // read does not listen to the dependency.
+      expect(find.text('Guest: No profile data'), findsOneWidget);
+
+      profile.updateProfile('Writes Dart');
+      await tester.pump();
+
+      expect(find.text('Alice: Writes Dart'), findsOneWidget);
+    });
+
+    test('should throw error when no cached dependency exists', () {
+      final settings = binding.read(_settingsSpec);
+
+      expect(
+        // ignore: invalid_use_of_protected_member
+        () => settings.viewModelBinding.readCached<AuthViewModel>(),
+        throwsA(isA<ViewModelError>().having(
+          (error) => error.toString(),
+          'toString',
+          contains('no AuthViewModel instance found'),
+        )),
+      );
+    });
+  });
+
+  group('Widget Dependency Binding Tests', () {
+    testWidgets('should handle multiple dependent ViewModels correctly',
+        (tester) async {
       await tester.pumpWidget(
-        const MaterialApp(
-          home: TestDependencyWidget(),
-        ),
+        const MaterialApp(home: TestMultipleDependencyWidget()),
       );
+      expect(find.text('Welcome Guest! Theme: light'), findsOneWidget);
 
-      // Verify the widget builds successfully, which means dependencies work
-      expect(find.byType(TestDependencyWidget), findsOneWidget);
-    });
+      auth().login('Alice');
+      await tester.pump();
+      expect(find.text('Welcome Alice! Theme: light'), findsOneWidget);
 
-    test('should throw error when no context exists', () {
-      final orphanViewModel = SettingsViewModel();
-
-      expect(
-        () => orphanViewModel.viewModelBinding.readCached<AuthViewModel>(),
-        throwsA(isA<ViewModelError>()),
-      );
-    });
-
-    test('should throw error when no context exists', () {
-      final orphanViewModel = SettingsViewModel();
-
-      expect(
-        () => orphanViewModel.viewModelBinding.readCached<AuthViewModel>(),
-        throwsA(isA<ViewModelError>()),
-      );
+      binding.read(_settingsSpec).setTheme('dark');
+      await tester.pump();
+      expect(find.text('Welcome Alice! Theme: dark'), findsOneWidget);
     });
   });
 
@@ -161,121 +143,57 @@ void main() {
         (tester) async {
       await tester.pumpWidget(
         const MaterialApp(
-          home: TestMultipleDependencyWidget(),
+          home: Column(children: [
+            TestDependencyWidget(),
+            TestMultipleDependencyWidget(),
+          ]),
         ),
       );
+      final shared = auth();
+      shared.login('Alice');
+      binding.read(_profileSpec).updateProfile('Writes Dart');
+      await tester.pump();
 
-      // Verify the widget builds successfully with multiple dependencies
-      expect(find.byType(TestMultipleDependencyWidget), findsOneWidget);
+      expect(find.text('Alice: Writes Dart'), findsOneWidget);
+      expect(find.text('Welcome Alice! Theme: light'), findsOneWidget);
+
+      // The page keeps the shared dependency until it is gone.
+      binding.dispose();
+      expect(shared.isDisposed, isFalse);
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(shared.isDisposed, isTrue);
     });
   });
-
-  group('Widget Dependency Binding Tests', () {
-    late AuthViewModel authViewModel;
-    late UserProfileViewModel profileViewModel;
-
-    setUp(() {
-      authViewModel = AuthViewModel();
-      profileViewModel = UserProfileViewModel();
-    });
-
-    testWidgets('should correctly bind dependencies between ViewModels',
-        (tester) async {
-      // Test dependency registration through actual ViewModel usage
-      await tester.pumpWidget(
-        const MaterialApp(
-          home: TestDependencyWidget(),
-        ),
-      );
-
-      // Verify the widget builds successfully with dependencies
-      expect(find.byType(TestDependencyWidget), findsOneWidget);
-    });
-
-    testWidgets('should handle multiple dependent ViewModels correctly',
-        (tester) async {
-      // Test multiple dependencies through actual widget usage
-      await tester.pumpWidget(
-        const MaterialApp(
-          home: TestMultipleDependencyWidget(),
-        ),
-      );
-
-      // Verify the widget builds successfully with multiple dependencies
-      expect(find.byType(TestMultipleDependencyWidget), findsOneWidget);
-    });
-  });
-}
-
-// Additional test ViewModels for complex circular dependency tests
-class ComplexCircularViewModelA with ViewModel {
-  String get name => 'ComplexA';
-}
-
-class ComplexCircularViewModelB with ViewModel {
-  String get name => 'ComplexB';
-}
-
-class ComplexCircularViewModelC with ViewModel {
-  String get name => 'ComplexC';
-}
-
-class IndirectCircularViewModelA with ViewModel {
-  String get name => 'IndirectA';
-}
-
-class IndirectCircularViewModelB with ViewModel {
-  String get name => 'IndirectB';
-}
-
-class IndirectCircularViewModelC with ViewModel {
-  String get name => 'IndirectC';
-}
-
-class IndirectCircularViewModelD with ViewModel {
-  String get name => 'IndirectD';
-}
-
-// Diamond pattern test ViewModels
-class DiamondRootViewModel with ViewModel {
-  String get name => 'DiamondRoot';
-}
-
-class DiamondLeftViewModel with ViewModel {
-  String get name => 'DiamondLeft';
-}
-
-class DiamondRightViewModel with ViewModel {
-  String get name => 'DiamondRight';
-}
-
-class DiamondLeafViewModel with ViewModel {
-  String get name => 'DiamondLeaf';
 }
 
 // Test widgets for dependency binding tests
-class TestDependencyWidget extends StatelessWidget {
+class TestDependencyWidget extends StatefulWidget {
   const TestDependencyWidget({super.key});
 
   @override
-  Widget build(BuildContext context) {
-    return const Scaffold(
-      body: Center(
-        child: Text('Test Dependency Widget'),
-      ),
-    );
-  }
+  State<TestDependencyWidget> createState() => _TestDependencyWidgetState();
 }
 
-class TestMultipleDependencyWidget extends StatelessWidget {
+class _TestDependencyWidgetState extends State<TestDependencyWidget>
+    with ViewModelStateMixin {
+  UserProfileViewModel get _profile => viewModelBinding.watch(_profileSpec);
+
+  @override
+  Widget build(BuildContext context) => Text(_profile.summary);
+}
+
+class TestMultipleDependencyWidget extends StatefulWidget {
   const TestMultipleDependencyWidget({super.key});
 
   @override
-  Widget build(BuildContext context) {
-    return const Scaffold(
-      body: Center(
-        child: Text('Test Multiple Dependency Widget'),
-      ),
-    );
-  }
+  State<TestMultipleDependencyWidget> createState() =>
+      _TestMultipleDependencyWidgetState();
+}
+
+class _TestMultipleDependencyWidgetState
+    extends State<TestMultipleDependencyWidget> with ViewModelStateMixin {
+  DashboardViewModel get _dashboard => viewModelBinding.watch(_dashboardSpec);
+
+  @override
+  Widget build(BuildContext context) => Text(_dashboard.welcomeMessage);
 }

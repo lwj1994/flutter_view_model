@@ -2,16 +2,19 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
+// ignore: unnecessary_import
+import 'package:meta/meta.dart' show internal;
 import 'package:view_model/src/view_model/app_lifecycle_observer.dart';
 import 'package:view_model/src/view_model/view_model.dart';
 
-/// ViewModelBindingPauseProvider controls manual pause/resume for a page/state.
+/// A source that pauses and resumes the bindings it was added to with
+/// `addPauseProvider`.
 ///
-/// - Call [onPause] to mark the page as paused (e.g., covered by another
-///   route).
-///   While paused, rebuilds triggered by bound ViewModels are ignored.
-/// - Call [onResume] to mark as resumed and invoke the provided callback to
-///   trigger a single refresh.
+/// - Call [pause] when the host is no longer visible, for example because
+///   another route covers it. While paused, changes of bound ViewModels cause
+///   no refresh.
+/// - Call [resume] when it is visible again. A binding that missed a change
+///   then refreshes once, unless another provider still pauses it.
 mixin class ViewModelBindingPauseProvider {
   final _controller = StreamController<bool>.broadcast();
   void pause() => _controller.add(true);
@@ -25,8 +28,15 @@ mixin class ViewModelBindingPauseProvider {
   Stream<bool> get onPauseStateChanged => _controller.stream;
 }
 
-/// A [ViewModelBindingPauseProvider] that signals pause/resume based on the
-/// application's lifecycle state ([AppLifecycleState]).
+/// A [ViewModelBindingPauseProvider] that pauses while the app is hidden.
+///
+/// It resumes as soon as the app is visible, which can be before the app has
+/// focus. Flutter reports [AppLifecycleState.inactive] then, for example for a
+/// desktop window in the background, while a native page above is closing, or
+/// under a native dialog.
+///
+/// It only follows changes. Created while the app is hidden, it pauses the next
+/// time the app is hidden.
 class AppPauseProvider with ViewModelBindingPauseProvider {
   StreamSubscription<AppLifecycleState>? _subscription;
 
@@ -34,7 +44,8 @@ class AppPauseProvider with ViewModelBindingPauseProvider {
     _subscription = AppLifecycleObserver().stream.listen((state) {
       if (state == AppLifecycleState.hidden) {
         pause();
-      } else if (state == AppLifecycleState.resumed) {
+      } else if (state == AppLifecycleState.inactive ||
+          state == AppLifecycleState.resumed) {
         resume();
       }
     });
@@ -50,11 +61,16 @@ class AppPauseProvider with ViewModelBindingPauseProvider {
 
 /// A [ViewModelBindingPauseProvider] that pauses/resumes based on [TickerMode].
 ///
-/// This provider is useful for pausing ViewModels when their widget is
-/// in a hidden state within a [TabBarView] or other [TickerMode] controlled
-/// environments. When [TickerMode] is disabled (false), the ViewModel is
-/// paused.
+/// Flutter disables [TickerMode] for a route fully covered by an opaque one, so
+/// this is the default visibility signal of [ViewModelStateMixin] and
+/// [ViewModelStatelessMixin]. When [TickerMode] is disabled (false), the
+/// ViewModel is paused.
 class TickerModePauseProvider with ViewModelBindingPauseProvider {
+  /// Called while the frame that shows the subtree again is being built. The
+  /// resume event arrives after that frame, too late to catch up in it.
+  @internal
+  VoidCallback? onShown;
+
   ValueListenable<bool>? _notifier;
   void subscribe(ValueListenable<bool> notifier) {
     if (_notifier == notifier) return;
@@ -68,6 +84,7 @@ class TickerModePauseProvider with ViewModelBindingPauseProvider {
     final v = _notifier?.value;
     if (v == null) return;
     if (v) {
+      onShown?.call();
       resume();
     } else {
       pause();
@@ -85,6 +102,34 @@ class TickerModePauseProvider with ViewModelBindingPauseProvider {
 /// A [ViewModelBindingPauseProvider] that uses [RouteAware]
 /// to determine pause state based on route navigation
 /// events (push, pop).
+///
+/// It is opt-in. The widget mixins already follow [TickerMode], which covers
+/// opaque routes without an observer. This provider also pauses a page that is
+/// still visible under a transparent [PageRoute], and it needs
+/// [ViewModel.routeObserver] in the Navigator's `observers`:
+///
+/// ```dart
+/// final _routePause = PageRoutePauseProvider();
+///
+/// @override
+/// void initState() {
+///   super.initState();
+///   viewModelBinding.addPauseProvider(_routePause);
+/// }
+///
+/// @override
+/// void didChangeDependencies() {
+///   super.didChangeDependencies();
+///   final route = ModalRoute.of(context);
+///   if (route is PageRoute) _routePause.subscribe(route);
+/// }
+///
+/// @override
+/// void dispose() {
+///   _routePause.dispose();
+///   super.dispose();
+/// }
+/// ```
 class PageRoutePauseProvider with ViewModelBindingPauseProvider, RouteAware {
   final List<PageRoute> _subscribedRoutes = [];
   final RouteObserver<PageRoute> _observer = ViewModel.routeObserver;
@@ -97,11 +142,20 @@ class PageRoutePauseProvider with ViewModelBindingPauseProvider, RouteAware {
   /// This method ensures that the provider is only subscribed once
   /// to each route,
   /// preventing duplicate subscriptions.
+  ///
+  /// Call it from `didChangeDependencies`, as the class documentation shows.
+  /// The observer does not report a route that is removed instead of popped, so
+  /// a host that calls this only once stays paused then.
   void subscribe(PageRoute route) {
-    if (_subscribedRoutes.contains(route)) return;
-    unsubscribe(_observer);
-    _subscribedRoutes.add(route);
-    _observer.subscribe(this, route);
+    if (!_subscribedRoutes.contains(route)) {
+      unsubscribe(_observer);
+      _subscribedRoutes.add(route);
+      _observer.subscribe(this, route);
+    }
+    // The host may come from a route that was covered. The observer is also not
+    // told when the route above is removed instead of popped, but once a frame
+    // showed that route, the removal changes the dependencies of the host.
+    if (route.isCurrent) resume();
   }
 
   /// Unsubscribes the provider from all routes.
@@ -134,6 +188,11 @@ class PageRoutePauseProvider with ViewModelBindingPauseProvider, RouteAware {
     // A new route has been pushed on top of the current one.
     // The current route is now obscured and should be paused.
     pause();
+    // Removed again before a frame, the new route leaves the dependencies of
+    // the host as they are, so nothing else would resume it.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_subscribedRoutes.any((route) => route.isCurrent)) resume();
+    });
   }
 
   @override

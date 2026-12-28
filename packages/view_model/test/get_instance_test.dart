@@ -1,5 +1,6 @@
 import 'dart:core';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:view_model/src/get_instance/manager.dart';
 import 'package:view_model/src/get_instance/store.dart';
@@ -320,8 +321,14 @@ void main() {
       final handle =
           instanceManager.getNotifier<ErrorDisposeModel>(factory: factory);
 
+      final reported = <Object>[];
+      final originalOnError = FlutterError.onError;
+      FlutterError.onError = (details) => reported.add(details.exception);
+      addTearDown(() => FlutterError.onError = originalOnError);
+
       // Should not throw exception but log error
       handle.unbindAll();
+      expect(reported.single.toString(), contains('Dispose error'));
       expect(handle.isDisposed, isTrue);
       expect(() => handle.instance, throwsA(isA<Error>()));
     });

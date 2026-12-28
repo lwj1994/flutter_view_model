@@ -23,8 +23,8 @@ mixin ViewModel {
   void Function() listen({required void Function() onChanged}) => () {};
 }
 class ViewModelBinding {
-  T read<T extends ViewModel>(ViewModelSpec<T> spec) => spec.builder();
-  T watch<T extends ViewModel>(ViewModelSpec<T> spec) => spec.builder();
+  T read<T extends ViewModel>(ViewModelFactory<T> spec) => spec.build();
+  T watch<T extends ViewModel>(ViewModelFactory<T> spec) => spec.build();
   T readCached<T extends ViewModel>({Object? key}) =>
       throw UnimplementedError();
   void dispose() {}
@@ -36,9 +36,12 @@ abstract class StateViewModel<S> with ViewModel {}
 class StateViewModelValueWatcher<S> {
   StateViewModelValueWatcher({required StateViewModel<S> viewModel});
 }
-class ViewModelSpec<T extends ViewModel> {
+abstract class ViewModelFactory<T> { T build(); }
+class ViewModelSpec<T extends ViewModel> extends ViewModelFactory<T> {
   final T Function() builder;
   ViewModelSpec({required this.builder, Object? key, bool aliveForever = false});
+  @override
+  T build() => builder();
   static ViewModelSpecWithArg<T, A> arg<T extends ViewModel, A>(
     {required T Function(A) builder, Object? Function(A)? key}) =>
       ViewModelSpecWithArg(builder: builder);
@@ -80,7 +83,9 @@ class Page with ViewModelStateMixin {
       StateViewModelValueWatcher(viewModel: viewModelBinding.watch(stateSpec));
   A get inline => viewModelBinding.read(ViewModelSpec(builder: A.new));
   A get lookup => viewModelBinding.readCached<A>(key: 'a');
+  ViewModel get widened => viewModelBinding.read(stateSpec);
 }
+final ViewModelFactory<StateViewModel<int>> widenedSpec = stateSpec;
 ''');
     final pluginPath = Directory.current.absolute.path;
     final options =
@@ -94,6 +99,8 @@ plugins:
       Platform.resolvedExecutable,
       arguments,
       workingDirectory: '${root.path}/app',
+      // The server otherwise leaves the compiled plugin in `~/.dartServer`.
+      environment: {'ANALYZER_STATE_LOCATION_OVERRIDE': '${root.path}/state'},
     );
     final get = await dart(['pub', 'get']);
     expect(get.exitCode, 0, reason: '${get.stdout}\n${get.stderr}');
@@ -110,6 +117,7 @@ plugins:
       'view_model_selector_with_watch',
       'view_model_undisposed_binding',
       'view_model_temporary_spec',
+      'view_model_spec_type_mismatch',
     ];
     const optIn = 'view_model_cached_lookup';
     expect(enabled.exitCode, isNot(0), reason: output);
@@ -122,6 +130,16 @@ plugins:
     for (final code in codes) {
       expect(output.toLowerCase(), contains(code), reason: output);
     }
+    // One rule with two messages: at the call, and where a spec is widened.
+    expect(
+      RegExp(
+        r'^warning\|[^|]*\|view_model_spec_type_mismatch\|',
+        caseSensitive: false,
+        multiLine: true,
+      ).allMatches(output).length,
+      2,
+      reason: output,
+    );
     final source = File('${root.path}/app/lib/main.dart').readAsStringSync();
     write(
       'app/lib/main.dart',
@@ -130,6 +148,8 @@ plugins:
     );
     final ignored = await dart(['analyze', '--format=machine']);
     expect(ignored.exitCode, 0, reason: '${ignored.stdout}\n${ignored.stderr}');
+    // The exit code stays 0 for an INFO.
+    expect('${ignored.stdout}'.toLowerCase(), isNot(contains('view_model_')));
     write('app/lib/main.dart', source);
     write(
       'app/analysis_options.yaml',

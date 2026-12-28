@@ -87,6 +87,10 @@ scope or its children; they remain until `recycle` or `ViewModel.reset()`.
   `key`; `tag` is only a grouping label. The spec object, builder, and
   constructor arguments do not participate: two different unkeyed specs of the
   same `T` resolve one instance within a binding.
+- `T` is the type argument of the resolving call. When it is omitted, Dart
+  infers it from the receiver before the spec, so an interface-typed getter
+  resolves the interface instead of the implementation the spec declares. Write
+  the spec's type at the call, or declare the spec as the interface.
 - An unkeyed root uses that root binding's private default key.
 - An unkeyed child uses its parent generation's private default key. The key is
   stable while that parent object is alive, even when roots A/B join or leave.
@@ -113,7 +117,9 @@ listen to the ViewModel's own `notifyListeners()`”; it does **not** mean
 
 Use `watch` inside a parent when child updates should notify the parent.
 Dependency bindings forward every notification; synchronous transactions only
-coalesce root binding refresh requests. Use `read` for imperative calls that
+coalesce root binding refreshes. Each root refreshes once, after every
+notification of the transaction has been delivered, and again only if another
+root's `onUpdate` changes state it watches. Use `read` for imperative calls that
 should not bubble child state notifications.
 
 Use `listen*` for business reactions instead of the removed
@@ -121,7 +127,9 @@ Use `listen*` for business reactions instead of the removed
 evaluated getter. Business callbacks are not coalesced with root refreshes and
 can observe intermediate values as dependencies update. Reentrant state
 transitions are delivered in order after the current event reaches all
-remaining listeners; the state value itself changes immediately.
+remaining listeners; the state value itself changes immediately. After
+`recycle`, subscriptions attach to the replacement once the same binding
+resolves that identity again.
 
 ### Cached lookup is an advanced escape hatch
 
@@ -161,7 +169,8 @@ The managed dependency graph must remain acyclic:
 Builder or constructor failure is atomic: tentative dependency scopes,
 children, listeners, and owner paths are rolled back. An `onCreate` exception
 keeps the existing lifecycle policy: it is reported through
-`ViewModelConfig.onError`, and creation continues.
+`ViewModelConfig.onError`, or `FlutterError.reportError` when no handler is set,
+and the constructed instance stays in use.
 
 Ownership writes use the handle's `bindOwner` / `unbindOwner` entry points.
 Resolution validates the dependency edge, registers adjacency and disposal
@@ -185,7 +194,15 @@ policy.
   independent instance. If a global replacement is intentional, call
   `recycle(vm)` and let getter-based `watch(spec)`/`read(spec)` create a new
   handle and dependency tree on the next access.
-- Do not resolve new dependencies from `dispose()`.
+- Dependencies are still available in `onDispose(arg)` before
+  `super.onDispose(arg)`. Do not resolve them from `dispose()` or an
+  `addDispose` callback, which run after that point.
+- `ViewModel.reset()` rejects every resolution, including one in `onDispose`.
+  An `onDispose` that throws before `super.onDispose(arg)` skips the remaining
+  cleanup of that ViewModel, so dispose the owning binding before a reset. An
+  `aliveForever` instance outlives its binding; `recycle` it between the two. If
+  it is recycled earlier, an owner that is still alive can create it again.
+- An `addDispose` callback registered after disposal runs immediately.
 
 ## 6. Standalone binding hosts
 

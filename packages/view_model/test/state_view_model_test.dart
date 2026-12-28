@@ -12,13 +12,9 @@ void main() {
     test("should correctly trigger listeners on batch state updates", () {
       final owner = _createTestViewModelOwner();
       const total = 100;
-      int listenStateCount = 0;
+      final states = <(String?, String)>[];
 
-      owner.viewModel.listenState(onChanged: (p, s) {
-        listenStateCount++;
-        expect(s, listenStateCount.toString());
-        expect(p, (listenStateCount - 1).toString());
-      });
+      owner.viewModel.listenState(onChanged: (p, s) => states.add((p, s)));
 
       int listenCallbackCount = 0;
       owner.viewModel.listen(onChanged: () {
@@ -31,7 +27,7 @@ void main() {
 
       // No need to wait - notifications are now synchronous
       expect(listenCallbackCount, total);
-      expect(listenStateCount, total);
+      expect(states, [for (int i = 1; i <= total; i++) ('${i - 1}', '$i')]);
     });
 
     test("should correctly update state on notifyListeners", () {
@@ -54,18 +50,38 @@ void main() {
   group('state_view_model extras', () {
     test('listenState unsubscription works', () {
       final owner = _createTestViewModelOwner();
-      final dispose = owner.viewModel.listenState(onChanged: (prev, curr) {});
+      final states = <String?>[];
+      final dispose = owner.viewModel.listenState(
+        onChanged: (prev, curr) => states.add(curr),
+      );
+
+      owner.viewModel.setState('1');
       dispose();
+      owner.viewModel.setState('2');
+
+      expect(states, ['1']);
     });
 
     test('notifyListeners after dispose is ignored', () {
       final owner = _createTestViewModelOwner();
-      owner.notifyListenersAfterRecycle();
+      final viewModel = owner.viewModel;
+      owner.recycle(viewModel);
+      var calls = 0;
+      viewModel
+        ..listen(onChanged: () => calls++)
+        ..notifyListeners();
+
+      expect(calls, 0);
     });
 
     test('setState after dispose is ignored', () {
-      final owner = _createTestViewModelOwner();
-      owner.setStateAfterRecycle("1");
+      final owner = _createTestViewModelOwner(initialState: '0');
+      final viewModel = owner.viewModel;
+      owner.recycle(viewModel);
+
+      viewModel.setState('1');
+
+      expect(viewModel.state, '0');
     });
 
     test('notifyListeners only notifies general listeners', () {
@@ -386,18 +402,6 @@ class _TestViewModelOwner with ViewModelBinding {
 
   TestViewModel get viewModel =>
       viewModelBinding.read(_testViewModelSpec(initialState));
-
-  void notifyListenersAfterRecycle() {
-    final disposedViewModel = viewModel;
-    viewModelBinding.recycle(disposedViewModel);
-    disposedViewModel.notifyListeners();
-  }
-
-  void setStateAfterRecycle(String state) {
-    final disposedViewModel = viewModel;
-    viewModelBinding.recycle(disposedViewModel);
-    disposedViewModel.setState(state);
-  }
 }
 
 class _UserViewModelOwner with ViewModelBinding {

@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:view_model/view_model.dart';
 import 'package:view_model/src/view_model/binding_zone.dart';
-import 'package:view_model/src/view_model/state_store.dart';
 
 // Test ViewModels
 class CounterViewModel extends StateViewModel<int> {
@@ -422,12 +421,10 @@ void main() {
       expect(() => handler.binding, throwsA(isA<ViewModelError>()));
     });
 
-    test('runWithBinding sets zone value', () {
+    test('without an owner, the resolving binding is used', () {
       final viewModelBinding = TestViewModelBinding();
       runWithBinding(() {
-        final handler = ViewModelBindingHandler();
-        // Should pick up from Zone
-        expect(handler.binding, viewModelBinding);
+        expect(ViewModelBindingHandler().binding, viewModelBinding);
       }, viewModelBinding);
     });
 
@@ -458,13 +455,10 @@ void main() {
       final v = TestViewModelBinding();
       final vm = v.watch(ViewModelSpec(builder: () => CounterViewModel()));
 
-      int count = 0;
-      v.performForAllViewModels((viewModel) {
-        count++;
-        expect(viewModel, vm);
-      });
+      final visited = <ViewModel>[];
+      v.performForAllViewModels(visited.add);
 
-      expect(count, 1);
+      expect(visited, [same(vm)]);
     });
 
     test('listen / listenState on ViewModelBinding', () async {

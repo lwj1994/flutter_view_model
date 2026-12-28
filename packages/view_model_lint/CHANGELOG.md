@@ -1,3 +1,41 @@
+## Unreleased
+
+- Add the `view_model_spec_type_mismatch` warning, enabled by default. It reports
+  a `read`, `watch`, `listen*`, or `ViewModelBuilder` call that resolves another
+  type than its spec declares, usually because the omitted type argument was
+  inferred from an interface-typed receiver. The type is part of instance
+  identity, so such a call does not get the instance the spec shares. The quick
+  fix writes the spec's type at the call, which changes the instance it gets; the
+  batch command therefore reminds you to check cached lookups. The rule also
+  reports where a spec is handed on as a spec of a supertype, for example as a
+  constructor argument, because the calls that resolve it there look consistent.
+- The `view_model_temporary_spec` fix that moves an inline spec to a top-level
+  variable keeps the type that the call gave the spec, such as `Auth` in
+  `Auth get auth => read(ViewModelSpec(builder: AuthImpl.new))`. The variable used
+  to take the type of the builder, which is another instance identity.
+- The `view_model_temporary_spec` fixes no longer break or change working code.
+  A field becomes `static` only if its own class is all that uses it and nothing
+  assigns or overrides it. Any other field, for example one that is read as
+  `widget.spec`, keeps a reference to a spec that moves to a top-level variable.
+  A spec stays in place if an argument such as `key: Session.userId` can differ
+  from call to call, or if its builder uses a member of the enclosing extension
+  or only assigns a local variable or a field.
+- Quick fixes write a type only where its name means that type. They no longer
+  confuse classes that share a name, import the `src` libraries of another
+  package or a library that gives another meaning to a name in use, or turn
+  `(int, List<int>)` into `(int, List<dynamic>)`.
+- The `view_model_alive_forever_key` fix no longer makes specs share an instance
+  by accident. Another spec of the same type in the library gets a key of its
+  own, and there is no fix for a spec that uses its scope, such as a parameter.
+- The `view_model_cached_instance` fix is no longer offered where every access of
+  the getter could resolve another instance, as with `itemSpec(Object())`.
+- The batch command gives every variable and key that it adds in a library a name
+  of its own, and no longer stops after ten rounds.
+- `view_model_undisposed_binding` no longer reports
+  `addTearDown(ViewModelBinding().dispose)`.
+- Correct the `view_model_instance_handoff` example in RULES.md: separate owners
+  share an instance only through a keyed spec.
+
 ## 1.4.0
 
 - Migrate to analyzer 14 (`analyzer` >=14.3.0 <15.0.0, `analysis_server_plugin`

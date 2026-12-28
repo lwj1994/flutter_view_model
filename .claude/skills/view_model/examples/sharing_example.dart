@@ -17,7 +17,7 @@ class ProfileViewModel with ViewModel {
   // Dependency injection via viewModelBinding
   // It automatically binds ProfileViewModel's lifecycle to AuthService if needed,
   // but here authSpec is aliveForever.
-  late final auth = viewModelBinding.read(authSpec);
+  AuthService get auth => viewModelBinding.read(authSpec);
 
   String get status => auth.isLoggedIn ? 'Online' : 'Offline';
 }

@@ -13,6 +13,7 @@ import 'package:view_model/src/view_model/binding_zone.dart';
 import 'package:view_model/src/view_model/construction_transaction.dart';
 import 'package:view_model/src/view_model/pause_aware.dart';
 import 'package:view_model/src/view_model/pause_provider.dart';
+import 'package:view_model/src/view_model/spec.dart';
 import 'package:view_model/src/view_model/util.dart';
 import 'package:view_model/src/view_model/config.dart';
 import 'package:view_model/src/view_model/view_model.dart';
@@ -20,24 +21,59 @@ import 'package:view_model/src/view_model/update_transaction.dart';
 
 import 'state_store.dart';
 
-class _BindingSubscription {
-  _BindingSubscription({
-    required ViewModel viewModel,
-    required Function() Function(ViewModel viewModel) attach,
-  }) : _viewModel = viewModel {
-    _remove = attach(viewModel);
-  }
+/// Whether two arguments can be compared by value. Closures, collections and
+/// other objects may be rebuilt on every call without meaning anything new, and
+/// NaN differs even from itself.
+bool _isPlainValue(Object? value) =>
+    value == null ||
+    value is String ||
+    value is num && !value.isNaN ||
+    value is bool ||
+    value is Enum ||
+    value is DateTime ||
+    value is Duration ||
+    value is Uri ||
+    value is BigInt ||
+    value is Symbol;
 
-  final ViewModel _viewModel;
-  late Function() _remove;
-  bool _disposed = false;
+/// [Error.safeToString] prints most plain values as `Instance of 'X'`, so it is
+/// only the fallback for an enum whose own `toString` throws.
+String _describePlainValue(Object? value) {
+  if (value is String) return Error.safeToString(value);
+  try {
+    return '$value';
+  } catch (_) {
+    return Error.safeToString(value);
+  }
+}
+
+/// One `listen*` registration, attached to one ViewModel generation at a time.
+class _BindingSubscription {
+  _BindingSubscription(this._attach);
+
+  final Function() Function(ViewModel viewModel) _attach;
+  final int _resetCount = instanceManager.resetCount;
+  ViewModel? _viewModel;
+  Function()? _remove;
+
+  /// Whether `ViewModel.reset()` ended the runtime it was registered in.
+  bool get isObsolete => _resetCount != instanceManager.resetCount;
 
   bool isAttachedTo(ViewModel viewModel) => identical(_viewModel, viewModel);
 
-  void dispose() {
-    if (_disposed) return;
-    _disposed = true;
-    _remove.call();
+  /// Moves to [viewModel] from the generation it is attached to, if any.
+  void attachTo(ViewModel viewModel) {
+    if (isAttachedTo(viewModel)) return;
+    detach();
+    _viewModel = viewModel;
+    _remove = _attach(viewModel);
+  }
+
+  void detach() {
+    final remove = _remove;
+    _viewModel = null;
+    _remove = null;
+    remove?.call();
   }
 }
 
@@ -139,6 +175,10 @@ abstract interface class ViewModelBindingInterface {
   ///
   /// The listener is automatically cleaned up when this binding is disposed.
   /// For a manual disposer, call `ViewModel.listen(...)` on the instance.
+  ///
+  /// After [recycle], the listener follows the replacement as soon as this
+  /// binding resolves the same type and key again. A binding that only listens
+  /// must call [read] with the spec to follow it.
   void listen<VM extends ViewModel>(
     ViewModelFactory<VM> factory, {
     required VoidCallback onChanged,
@@ -193,8 +233,8 @@ abstract interface class ViewModelBindingHost {
 ///
 /// - **Lifecycle Management**: Automatically creates, caches, and disposes
 ///   ViewModels based on reference counting
-/// - **Dependency Injection**: Resolves ViewModel dependencies using
-///   Zone-based dependency resolution
+/// - **Dependency Injection**: Resolves the dependencies of a ViewModel
+///   through a dependency binding that belongs to that ViewModel
 /// - **Pause/Resume**: Manages pause/resume lifecycle through
 ///   [ViewModelBindingPauseProvider]s
 /// - **Update Notifications**: Provides [onUpdate] hook for responding to
@@ -269,12 +309,16 @@ abstract interface class ViewModelBindingHost {
 /// - [ViewModelStateMixin]: Mixin that uses ViewModelBinding for StatefulWidget
 /// - [ViewModelBindingPauseProvider]: Interface for pause/resume providers
 mixin class ViewModelBinding implements ViewModelBindingInterface {
+  /// Sequence for [id]. An identity hash can repeat, and two bindings with one
+  /// id would share a single ownership entry on the ViewModels they hold.
+  static int _nextId = 0;
+
   late final String _id = _createId();
   bool _devToolsRegistered = false;
 
   String _createId() {
     final name = getName();
-    final bindingId = "$name#${identityHashCode(this)}";
+    final bindingId = "$name#${_nextId++}";
     _devToolsRegistered = true;
     ViewModel.registerBindingForDevTools(
       bindingId: bindingId,
@@ -328,21 +372,35 @@ mixin class ViewModelBinding implements ViewModelBindingInterface {
   );
   final Map<ViewModel, Function()> _stateListeners = Map.identity();
   final _defaultViewModelKey = ViewModelPrivateKey();
-  final List<_BindingSubscription> _subscriptions = [];
+
+  /// `listen*` registrations by cache identity. Unlike a getter they are not
+  /// evaluated again after a recycle, so each one stays here and moves to the
+  /// replacement when this binding resolves it.
+  ///
+  /// An overridden [viewModelBinding] resolves the instance in another binding.
+  /// Until this binding holds that instance as well, the registration is kept
+  /// under null, where no unbind or recycle reaches it: it lasts as long as the
+  /// instance keeps its listeners.
+  final Map<(Type, Object?)?, List<_BindingSubscription>> _subscriptions = {};
   final Map<(Type, Object), Object> _factorySources = {};
   final Map<ViewModel, (Type, Object)> _factoryIdentities = Map.identity();
 
+  /// Spec arguments each unkeyed instance was built from, for debug warnings.
+  /// Emptied once an instance has been reported. They belong to the instance:
+  /// another binding can keep it while this one releases and resolves it again.
+  static final Expando<List<Object?>> _factoryArguments = Expando();
+
   /// Handles this binding already owns directly, by resolved type and key.
   ///
-  /// A spec resolution that hits this map skips the Zone and Store round trip:
-  /// the direct bind, ref and handle listener it would add already exist.
+  /// A spec resolution that hits this map skips the Store round trip: the
+  /// direct bind, ref and handle listener it would add already exist.
   /// Entries are removed when the handle is detached, recycled or disposed.
   final Map<(Type, Object), InstanceHandle> _resolvedHandles = {};
 
   void _handleInstanceChange() {
-    if (markViewModelBindingUpdated(this)) {
-      onUpdate();
-    }
+    requestViewModelBindingRefresh(this, () {
+      if (!_dispose) onUpdate();
+    });
   }
 
   @protected
@@ -355,8 +413,21 @@ mixin class ViewModelBinding implements ViewModelBindingInterface {
   VoidCallback? _handleInstanceAttached(
     InstanceHandle handle,
     ViewModel viewModel,
-  ) =>
-      null;
+  ) {
+    if (_subscriptions.isEmpty) return null;
+    _adoptSubscriptions(handle, viewModel);
+    return () {
+      final subscriptions = _subscriptions[handle.identity];
+      if (subscriptions == null) return;
+      subscriptions.removeWhere((subscription) => subscription.isObsolete);
+      // A listener told earlier about a recycle can resolve the replacement
+      // before this binding has been told, so some may still be attached to the
+      // recycled generation.
+      for (final subscription in subscriptions.toList(growable: false)) {
+        subscription.attachTo(viewModel);
+      }
+    };
+  }
 
   @protected
   VoidCallback? _handleInstanceDetached(
@@ -365,13 +436,7 @@ mixin class ViewModelBinding implements ViewModelBindingInterface {
   ) {
     _stateListeners.remove(viewModel)?.call();
     _resolvedHandles.removeWhere((_, value) => identical(value, handle));
-    final subscriptions = _subscriptions
-        .where((subscription) => subscription.isAttachedTo(viewModel))
-        .toList(growable: false);
-    for (final subscription in subscriptions) {
-      subscription.dispose();
-      _subscriptions.remove(subscription);
-    }
+    if (_subscriptions.isNotEmpty) _releaseSubscriptions(handle, viewModel);
     assert(() {
       final identity = _factoryIdentities.remove(viewModel);
       if (identity != null) {
@@ -382,28 +447,72 @@ mixin class ViewModelBinding implements ViewModelBindingInterface {
     return null;
   }
 
-  void _addSubscription<VM extends ViewModel>(
-    VM viewModel,
-    Function() Function(VM viewModel) attach,
-  ) {
-    _subscriptions.add(
-      _BindingSubscription(
-        viewModel: viewModel,
-        attach: (value) => attach(value as VM),
-      ),
-    );
+  /// Files the registrations on [viewModel] that were made while only another
+  /// binding held it.
+  void _adoptSubscriptions(InstanceHandle handle, ViewModel viewModel) {
+    final unowned = _subscriptions[null];
+    if (unowned == null) return;
+    bool isAdopted(_BindingSubscription it) => it.isAttachedTo(viewModel);
+    final adopted = unowned.where(isAdopted).toList(growable: false);
+    if (adopted.isEmpty) return;
+    unowned.removeWhere(isAdopted);
+    _subscriptions.putIfAbsent(handle.identity, () => []).addAll(adopted);
   }
 
-  /// Called when any watched ViewModel notifies changes.
+  void _releaseSubscriptions(InstanceHandle handle, ViewModel viewModel) {
+    final identity = handle.identity;
+    final registered = _subscriptions[identity];
+    if (registered == null) return;
+    bool isReleased(_BindingSubscription it) => it.isAttachedTo(viewModel);
+    final released = registered.where(isReleased).toList(growable: false);
+    // Only a recycle can be followed by a replacement; an unbind ends them.
+    if (!handle.isRecycling) {
+      registered.removeWhere(isReleased);
+      if (registered.isEmpty) _subscriptions.remove(identity);
+    }
+    for (final subscription in released) {
+      subscription.detach();
+    }
+  }
+
+  void _addSubscription<VM extends ViewModel>(
+    ViewModelFactory<VM> factory,
+    Function() Function(VM viewModel) attach,
+  ) {
+    final viewModel = viewModelBinding.read<VM>(factory);
+    final subscription = _BindingSubscription((value) => attach(value as VM))
+      ..attachTo(viewModel);
+    _subscriptions
+        .putIfAbsent(_cacheIdentity(viewModel), () => [])
+        .add(subscription);
+  }
+
+  /// The identity under which this binding holds [viewModel], if it does.
+  /// Calling `factory.key()` a second time could return another key.
+  (Type, Object?)? _cacheIdentity(ViewModel viewModel) {
+    for (final handle in _instanceController.instanceNotifiers) {
+      if (!handle.isDisposed && identical(handle.instance, viewModel)) {
+        return handle.identity;
+      }
+    }
+    return null;
+  }
+
+  /// Called after watched ViewModels change.
   ///
-  /// Override this method to request a refresh. [WidgetViewModelBinding]
-  /// calls `setState()` so the next build reads the latest values. Synchronous
-  /// root refresh requests are coalesced at the first notification, so use
-  /// `listen`, `listenState`, or `listenStateSelect` for business reactions
-  /// that must observe subsequent changes in the same transaction.
+  /// Override this method to read the new values or request a refresh;
+  /// [WidgetViewModelBinding] calls `setState()`.
+  ///
+  /// One synchronous propagation calls it once, after every notification has
+  /// been delivered, even when several ViewModels changed. It is called again
+  /// only if the `onUpdate` of another binding then changes something this one
+  /// watches; changes this method makes itself do not call it again. Use
+  /// `listen`, `listenState`, or `listenStateSelect` to react to each
+  /// individual change.
   ///
   /// This method is called automatically when:
   /// - A watched ViewModel calls `notifyListeners()`
+  /// - A resolved ViewModel is recycled, even while the binder is paused
   /// - The binder resumes from pause with missed updates
   ///
   /// Example:
@@ -411,8 +520,7 @@ mixin class ViewModelBinding implements ViewModelBindingInterface {
   /// @override
   /// void onUpdate() {
   ///   super.onUpdate();
-  ///   // Request a refresh; read current values when that refresh runs.
-  ///   print("ViewModel updated");
+  ///   badge.count = viewModelBinding.read(cartSpec).itemCount;
   /// }
   /// ```
   @mustCallSuper
@@ -430,9 +538,8 @@ mixin class ViewModelBinding implements ViewModelBindingInterface {
   @protected
   @mustCallSuper
   void onResume() {
-    if (_hasMissedUpdates) {
-      _hasMissedUpdates = false;
-      onUpdate();
+    if (_takeMissedUpdates()) {
+      _handleInstanceChange();
       viewModelLog("${getName()} Resume with missed updates, updated");
     }
   }
@@ -784,6 +891,7 @@ mixin class ViewModelBinding implements ViewModelBindingInterface {
     assert(() {
       _recordFactoryResolution<VM>(factory, key);
       _factoryIdentities[res] = identity;
+      if (configuredKey == null) _checkFactoryArguments<VM>(factory, res);
       return true;
     }());
 
@@ -827,7 +935,66 @@ mixin class ViewModelBinding implements ViewModelBindingInterface {
     }());
   }
 
+  /// Warns once per instance when an unkeyed spec is called with other plain
+  /// values than the ones its cached instance was built from.
+  void _checkFactoryArguments<VM extends ViewModel>(
+    ViewModelFactory<VM> factory,
+    VM viewModel,
+  ) {
+    final arguments =
+        (factory is ViewModelSpec<VM> ? factory.debugArguments : null) ??
+            const [];
+    final built = _factoryArguments[viewModel] ??= [
+      // The instance can outlive the page that a closure belongs to.
+      for (final argument in arguments)
+        _isPlainValue(argument) ? argument : const Object(),
+    ];
+    if (built.length != arguments.length) return;
+    for (var i = 0; i < built.length; i++) {
+      // Checked first, so that the `==` of other objects never runs here.
+      if (!_isPlainValue(built[i]) ||
+          !_isPlainValue(arguments[i]) ||
+          built[i] == arguments[i]) {
+        continue;
+      }
+      _factoryArguments[viewModel] = const [];
+      debugPrint(
+        'view_model warning: $VM was built with '
+        '${_describePlainValue(built[i])} but is now requested with '
+        '${_describePlainValue(arguments[i])} in binding $id. The spec has no '
+        'key, so the first instance is reused and the new argument is '
+        'ignored. Derive the key from the arguments, for example '
+        '"key: (id) => id", to get one instance per value.',
+      );
+      return;
+    }
+  }
+
   bool _hasMissedUpdates = false;
+
+  /// Whether updates were missed while paused. A caller that gets true has to
+  /// refresh; the next [onResume] no longer does.
+  bool _takeMissedUpdates() {
+    final missed = _hasMissedUpdates;
+    _hasMissedUpdates = false;
+    return missed;
+  }
+
+  /// Ends the pause of [provider] in the frame that shows the host again. Its
+  /// resume event arrives after that frame, which would still build the host
+  /// with [isPaused] true.
+  ///
+  /// Returns whether that frame has to build the host: it missed updates, and
+  /// nothing else pauses it.
+  @internal
+  bool resumeInFrame(ViewModelBindingPauseProvider provider) {
+    final missed = _takeMissedUpdates();
+    _pauseAwareController.resumeNow(provider);
+    if (!missed || !isPaused) return missed;
+    // Another provider still pauses the host, and refreshes it when it ends.
+    _hasMissedUpdates = true;
+    return false;
+  }
 
   /// Adds a listener to a ViewModel for automatic widget rebuilding.
   ///
@@ -841,28 +1008,38 @@ mixin class ViewModelBinding implements ViewModelBindingInterface {
   /// Parameters:
   /// - [res]: The ViewModel to listen to
   void _addListener(ViewModel res) {
-    if (!_stateListeners.containsKey(res)) {
-      _stateListeners[res] = res.listen(onChanged: () {
-        if (_dispose) return;
-        // When paused, ignore updates; we'll blindly refresh on resume.
-        if (_pauseAwareController.isPaused) {
-          _hasMissedUpdates = true;
-          viewModelLog(
-            "${getName()} is paused, delay rebuild",
-          );
-          return;
-        }
-        // Dependency notifications can drive explicit business listeners on
-        // the parent. Only coalesce root invalidations; dropping a dependency
-        // path here can leave those listeners with an intermediate value.
-        if (isDependencyBinding || markViewModelBindingUpdated(this)) {
-          onViewModelUpdate(res);
-        }
-      });
+    if (_stateListeners.containsKey(res)) return;
+    void refresh() {
+      if (_dispose) return;
+      // A listener that ran later may have released it.
+      _stateListeners.containsKey(res) ? onViewModelUpdate(res) : onUpdate();
     }
+
+    _stateListeners[res] = res.listen(onChanged: () {
+      if (_dispose) return;
+      // When paused, ignore updates; we'll blindly refresh on resume.
+      if (_pauseAwareController.isPaused) {
+        _hasMissedUpdates = true;
+        viewModelLog(
+          "${getName()} is paused, delay rebuild",
+        );
+        return;
+      }
+      // Dependency notifications can drive explicit business listeners on
+      // the parent. Only coalesce root invalidations; dropping a dependency
+      // path here can leave those listeners with an intermediate value.
+      if (isDependencyBinding) {
+        onViewModelUpdate(res);
+      } else {
+        requestViewModelBindingRefresh(this, refresh);
+      }
+    });
   }
 
   /// Source-aware hook for updates emitted by a watched ViewModel.
+  ///
+  /// When several watched ViewModels change in one synchronous propagation,
+  /// [viewModel] is the first of them.
   @protected
   void onViewModelUpdate(ViewModel viewModel) {
     onUpdate();
@@ -946,15 +1123,18 @@ mixin class ViewModelBinding implements ViewModelBindingInterface {
     _factoryIdentities.clear();
     // Run listener cleanup callbacks before disposing the instance controller,
     // to avoid listener callbacks firing during the disposal cascade.
-    for (final subscription in _subscriptions.toList(growable: false)) {
+    final subscriptions = [
+      for (final registered in _subscriptions.values) ...registered,
+    ];
+    _subscriptions.clear();
+    for (final subscription in subscriptions) {
       try {
-        subscription.dispose();
+        subscription.detach();
       } catch (e, stack) {
         reportViewModelError(e, stack, ErrorType.dispose,
             'ViewModelBinding dispose listener error');
       }
     }
-    _subscriptions.clear();
     try {
       _pauseAwareController.dispose();
     } catch (e, stack) {
@@ -977,8 +1157,7 @@ mixin class ViewModelBinding implements ViewModelBindingInterface {
     ViewModelFactory<VM> factory, {
     required VoidCallback onChanged,
   }) {
-    final vm = viewModelBinding.read(factory);
-    _addSubscription(vm, (value) => value.listen(onChanged: onChanged));
+    _addSubscription(factory, (vm) => vm.listen(onChanged: onChanged));
   }
 
   @override
@@ -986,8 +1165,7 @@ mixin class ViewModelBinding implements ViewModelBindingInterface {
     ViewModelFactory<VM> factory, {
     required void Function(S previous, S state) onChanged,
   }) {
-    final VM vm = viewModelBinding.read<VM>(factory);
-    _addSubscription(vm, (value) => value.listenState(onChanged: onChanged));
+    _addSubscription(factory, (vm) => vm.listenState(onChanged: onChanged));
   }
 
   @override
@@ -997,10 +1175,9 @@ mixin class ViewModelBinding implements ViewModelBindingInterface {
     bool Function(R previous, R current)? equals,
     required void Function(R previous, R current) onChanged,
   }) {
-    final VM vm = viewModelBinding.read<VM>(factory);
     _addSubscription(
-      vm,
-      (value) => value.listenStateSelect(
+      factory,
+      (vm) => vm.listenStateSelect(
         onChanged: onChanged,
         selector: selector,
         equals: equals,
@@ -1046,7 +1223,6 @@ class ViewModelDependencyBinding extends ViewModelBinding {
     required void Function(ViewModel dependency) onDependencyUpdate,
   })  : _parent = parent,
         _onDependencyUpdate = onDependencyUpdate {
-    registerViewModelConstructionRollback(dispose);
     _propagatedOwners.addAll(parentHandler.constructionExternalOwners);
     _removeOwnerListener = parentHandler.addOwnerDeltaListener(
       (revision, owner, added) =>
@@ -1063,7 +1239,7 @@ class ViewModelDependencyBinding extends ViewModelBinding {
   final Set<ViewModelBinding> _propagatedOwners = LinkedHashSet.identity();
 
   /// Parent owner revision [_propagatedOwners] reflects; null until the first
-  /// change, because construction may have used the Zone fallback owner.
+  /// change, because construction may have used the resolving binding instead.
   int? _syncedRevision;
   final Map<InstanceHandle, _DependencyEdge> _dependencies = Map.identity();
   late final void Function() _removeOwnerListener;
@@ -1090,7 +1266,9 @@ class ViewModelDependencyBinding extends ViewModelBinding {
   ) {
     final edge = _DependencyEdge(viewModel);
     _dependencies[handle] = edge;
+    final resume = super._handleInstanceAttached(handle, viewModel);
     return () {
+      resume?.call();
       for (final owner in _propagatedOwners.toList(growable: false)) {
         _attachOwner(handle, edge, owner);
       }

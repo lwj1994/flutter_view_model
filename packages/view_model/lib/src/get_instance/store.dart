@@ -140,7 +140,8 @@ class Store<T> implements RecyclableInstanceStore {
         _instances.remove(notifier.arg.key);
       }
       notifier.removeListener(onNotify);
-      if (_instances.isEmpty) {
+      // A builder that released the last instance still adds its own one here.
+      if (_instances.isEmpty && !isConstructingViewModel(T)) {
         _onStoreEmpty?.call();
       }
     }
@@ -204,8 +205,9 @@ class Store<T> implements RecyclableInstanceStore {
     }
 
     // Build and initialize the handle in one construction transaction. A
-    // failed constructor/onCreate releases dependency scopes created before
-    // the error and leaves no partially cached instance behind.
+    // failed builder releases dependency scopes created before the error and
+    // leaves no partially cached instance behind. An onCreate error is only
+    // reported: the constructed instance is cached and stays in use.
     final create = runInViewModelConstruction<InstanceHandle<T>>(
       type: T,
       key: realKey,
@@ -368,6 +370,9 @@ class InstanceHandle<T> with ChangeNotifier {
 
   /// Creation index for ordering instances by creation time.
   final int index;
+
+  /// Cache identity: a replacement created after a recycle has the same one.
+  (Type, Object?) get identity => (T, arg.key);
 
   /// Gets the current ViewModel instance.
   ///

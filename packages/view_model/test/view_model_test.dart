@@ -1,7 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:view_model/src/get_instance/manager.dart';
-import 'package:view_model/src/view_model/state_store.dart';
 import 'package:view_model/view_model.dart';
 import 'package:view_model/src/view_model/util.dart';
 
@@ -59,6 +58,41 @@ class ReentrantStateVM extends StateViewModel<int> {
   void increment() {
     setState(state + 1);
   }
+}
+
+/// Resets the library with a new configuration until the test ends.
+void _configure(ViewModelConfig config) {
+  void restore([ViewModelConfig? config]) {
+    ViewModel.reset();
+    ViewModel.initialize(
+      config: config ?? ViewModelConfig(isLoggingEnabled: true),
+    );
+  }
+
+  restore(config);
+  addTearDown(restore);
+}
+
+/// Collects the errors that the library reports until the test ends.
+List<(String, ErrorType)> _captureErrors({
+  bool Function(dynamic previous, dynamic state)? equals,
+}) {
+  final errors = <(String, ErrorType)>[];
+  _configure(ViewModelConfig(
+    equals: equals,
+    onError: (error, _, type) => errors.add(('$error', type)),
+  ));
+  return errors;
+}
+
+/// Collects what the library logs until the test ends.
+List<String> _captureLogs() {
+  _configure(ViewModelConfig(isLoggingEnabled: true));
+  final logs = <String>[];
+  final original = debugPrint;
+  debugPrint = (message, {wrapWidth}) => logs.add('$message');
+  addTearDown(() => debugPrint = original);
+  return logs;
 }
 
 void main() {
@@ -264,20 +298,6 @@ void main() {
     });
 
     test("addDispose", () async {
-      final vm = TestStatelessViewModel();
-      const bool disposeCalled = false;
-
-      // Use the public API to add dispose callback if exposed,
-      // or we need to use a method that calls addDispose.
-      // Wait, addDispose is protected in ViewModel mixin.
-      // We can't call it directly from outside unless we subclass.
-      // But TestStatelessViewModel is a ViewModel.
-      // We can't modify TestStatelessViewModel here easily as it is in another
-      // file.
-      // Let's define a local VM for this test.
-    });
-
-    test("addDispose local", () async {
       final vm = DisposeTestVM();
       bool called = false;
       vm.addDisposeCallback(() {
@@ -389,12 +409,18 @@ void main() {
     });
 
     test('ViewModel notifyListeners handles listener error', () {
+      final errors = _captureErrors();
       final vm = TestModel();
+      var delivered = 0;
       vm.listen(onChanged: () {
         throw Exception("Test Listener Error");
       });
-      // Should not throw
+      vm.listen(onChanged: () => delivered++);
+
       vm.notifyListeners();
+
+      expect(delivered, 1);
+      expect(errors, [('Exception: Test Listener Error', ErrorType.listener)]);
     });
 
     test('ViewModel notifyListeners after dispose', () {
@@ -405,9 +431,12 @@ void main() {
               builder: () => vm,
               arg: const InstanceArg(key: "dispose_notify")));
       handle.unbindAll();
+      var calls = 0;
+      vm.listen(onChanged: () => calls++);
 
-      // Should log but not throw
       vm.notifyListeners();
+
+      expect(calls, 0);
     });
 
     test('StateViewModel edge cases', () {
@@ -435,13 +464,17 @@ void main() {
       handle.unbindAll();
 
       vm.forceSetState(100); // Should log and return
+      expect(vm.state, 2);
     });
 
-    test('AutoDisposeController handles error', () async {
+    test('AutoDisposeController handles error', () {
+      final errors = _captureErrors();
       final vm = DisposeTestVM();
+      var released = false;
       vm.addDisposeCallback(() {
         throw Exception("Dispose Error");
       });
+      vm.addDisposeCallback(() => released = true);
 
       final handle = instanceManager.getNotifier(
           factory: InstanceFactory(
@@ -450,6 +483,10 @@ void main() {
 
       // Should not throw
       handle.unbindAll();
+
+      expect(released, isTrue);
+      expect(vm.isDisposed, isTrue);
+      expect(errors, [('Exception: Dispose Error', ErrorType.dispose)]);
     });
   });
 
@@ -634,79 +671,72 @@ void main() {
   });
 
   group('Coverage Tests', () {
-    test('readCached throws when disposed (manual verification logic)', () {
+    test('readCached does not find a recycled instance', () {
       final ref = _CoreRef();
+      addTearDown(ref.dispose);
       final fac = ViewModelSpec<TestModel>(
         builder: () => TestModel(),
         key: () => 'readCached_disposed',
       );
       final vm = ref.watch(fac);
+      expect(ref.readCached<TestModel>(key: fac.key()), same(vm));
+
       ref.recycle(vm);
 
-      // vm is disposed. The manager might have removed it.
-      // If we manually try to access it via readCached, it might return a new
-      // instance or not found?
-      // But we want to hit the "isDisposed" check inside readCached.
-      // This happens if the manager returns a disposed instance.
-      // Generally, manager removes it.
-      // So this line is hard to hit unless we have a race or specific state.
-      // However, let's try to mock or force it if possible.
-      // Actually, if we keep a strong ref to it, and manager keeps it?
-      // Manager removes it on recycle.
-      // So readCached will either create new or fail if key not found (and
-      // tag not found).
-      // To hit "nm.isDisposed", "vm" must be satisfied.
-      // This implies "vm" was found in cache but "isDisposed" is true.
-      // This is a safety check.
+      expect(vm.isDisposed, isTrue);
+      expect(
+        () => ref.readCached<TestModel>(key: fac.key()),
+        throwsA(isA<ViewModelError>()),
+      );
     });
 
     test('notifyListeners after dispose safely logs', () {
-      final vm = TestModel();
-      // We manually call dispose on VM to simulate
-      // Accessing protected member via a helper if needed, or just recycle.
-      // But recycle removes it from manager.
-      // We need to call notifyListeners ON the disposed instance.
-      // "vm" variable still holds it.
+      final logs = _captureLogs();
       final ref = _CoreRef();
-      final fac = ViewModelSpec<TestModel>(builder: () => vm);
-      ref.watch(fac);
+      addTearDown(ref.dispose);
+      final vm = ref.watch(ViewModelSpec<TestModel>(builder: TestModel.new));
       ref.recycle(vm);
+      logs.clear();
 
       // Now vm is disposed.
       vm.notifyListeners();
-      // Should log "notifyListeners after Disposed" and not throw.
+
+      expect(
+          logs.single, contains('TestModel: notifyListeners after Disposed'));
     });
 
     test('setState after dispose safely logs', () {
-      final vm = CoverageStateVM();
+      final logs = _captureLogs();
       final ref = _CoreRef();
-      final fac = ViewModelSpec<CoverageStateVM>(builder: () => vm);
-      ref.watch(fac);
+      addTearDown(ref.dispose);
+      final vm = ref.watch(
+        ViewModelSpec<CoverageStateVM>(builder: CoverageStateVM.new),
+      );
       ref.recycle(vm);
+      logs.clear();
 
       // Now vm is disposed.
       vm.forceSetState(123);
-      // Should log "setState after Disposed" and not throw.
+
+      expect(logs.single, contains('CoverageStateVM: setState after Disposed'));
+      expect(vm.state, 0);
     });
 
     test('onError is called when setState fails', () {
-      // To make setState fail without being disposed, we need _store.setState
-      // to throw.
-      // _store is private.
-      // We can use a mocked store if we could inject it, but we can't easily.
-      // However, we can use the fact that if we pass an invalid state?
-      // StateStore doesn't validate much.
-      // Alternative: Verify onError default implementation via subclass.
-      // We already did super.onError(e) in CoverageStateVM.
-      // Let's call it manually to cover the line.
-      final vm = CoverageStateVM();
-      // call via exposed method if we had one, or just assume the previous
-      // test might cover it?
-      // No, we need to cover the line `viewModelLog("error :$e");` inside
-      // `onError`.
-      // CoverageStateVM calls `super.onError(e)`.
-      // We can expose a method to trigger it.
-      vm.triggerError("Manual Error");
+      final reported = _captureErrors(
+        equals: (a, b) => throw Exception("Config Error"),
+      );
+      final ref = _CoreRef();
+      addTearDown(ref.dispose);
+      final vm = ref.read(
+        ViewModelSpec<_HandledErrorVM>(builder: _HandledErrorVM.new),
+      );
+
+      vm.forceSetState(1);
+
+      expect(vm.errors.single.toString(), 'Exception: Config Error');
+      // The override does not call super, so nothing else hears of it.
+      expect(reported, isEmpty);
     });
 
     test('previousState getter coverage', () {
@@ -718,45 +748,38 @@ void main() {
       expect(vm.previousState, 0);
     });
 
-    test('ViewModelLifecycle default methods coverage', () async {
-      final lc = EmptyLifecycle();
-      final remove = ViewModel.addLifecycle(lc);
-      final vm = TestModel();
+    test('ViewModelLifecycle default methods coverage', () {
+      final errors = _captureErrors();
+      addTearDown(ViewModel.addLifecycle(EmptyLifecycle()));
       final ref = _CoreRef();
-      final fac = ViewModelSpec<TestModel>(builder: () => vm);
+      addTearDown(ref.dispose);
 
-      // Trigger onCreate
-      ref.watch(fac);
-      // Trigger onBind (already done by watch)
-
-      // Trigger onUnbind/onDispose
+      // Trigger onCreate and onBind
+      final vm = ref.watch(ViewModelSpec<TestModel>(builder: TestModel.new));
+      // Trigger onUnbind and onDispose
       ref.recycle(vm);
 
-      remove();
+      expect(vm.isDisposed, isTrue);
+      // The library reports what a hook throws.
+      expect(errors, isEmpty);
     });
 
     test('setState catches error from config.equals', () {
-      final vm = CoverageStateVM();
-
-      // Reset to allow re-init
-      ViewModel.reset();
-
-      // Inject error-throwing config
-      ViewModel.initialize(
-          config: ViewModelConfig(
+      final errors = _captureErrors(
         equals: (a, b) => throw Exception("Config Error"),
-      ));
+      );
+      final ref = _CoreRef();
+      addTearDown(ref.dispose);
+      final vm = ref.read(
+        ViewModelSpec<CoverageStateVM>(builder: CoverageStateVM.new),
+      );
 
       // Trigger setState -> calls _store.setState -> calls isSameState ->
       // calls config.equals -> throws.
-      // Should be caught and calls onError
-      // We can verify onError effectively suppressed the crash (test does not
-      // fail).
       vm.forceSetState(999);
 
-      // Restore default
-      ViewModel.reset();
-      ViewModel.initialize(config: ViewModelConfig(isLoggingEnabled: true));
+      expect(errors, [('Exception: Config Error', ErrorType.listener)]);
+      expect(vm.state, 0);
     });
   });
 }
@@ -769,15 +792,14 @@ class CoverageStateVM extends StateViewModel<int> {
   void increment() => setState(state + 1);
 
   void forceSetState(int s) => setState(s);
+}
+
+/// Handles its own errors.
+class _HandledErrorVM extends CoverageStateVM {
+  final errors = <Object>[];
 
   @override
-  void onError(Object e, [StackTrace? stack]) {
-    super.onError(e, stack); // Coverage for super.onError
-  }
-
-  void triggerError(dynamic e) {
-    onError(e);
-  }
+  void onError(Object error, [StackTrace? stack]) => errors.add(error);
 }
 
 class DefaultSingletonFactory with ViewModelFactory<TestModel> {

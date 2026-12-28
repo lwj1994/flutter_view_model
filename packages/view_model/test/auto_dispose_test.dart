@@ -110,15 +110,14 @@ void main() {
         arg: const InstanceArg(key: 'perform_test'),
       );
 
-      controller.getInstance<TestStatelessViewModel>(factory: factory);
+      final vm = controller.getInstance<TestStatelessViewModel>(
+        factory: factory,
+      );
 
-      int count = 0;
-      controller.performForAllInstances((vm) {
-        count++;
-        expect(vm, isA<TestStatelessViewModel>());
-      });
+      final visited = <ViewModel>[];
+      controller.performForAllInstances(visited.add);
 
-      expect(count, 1);
+      expect(visited, [same(vm)]);
     });
 
     test('performForAllInstances reports action errors', () {

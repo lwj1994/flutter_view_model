@@ -2,8 +2,6 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:view_model/src/view_model/app_lifecycle_observer.dart';
-import 'package:view_model/src/view_model/pause_aware.dart';
 import 'package:view_model/view_model.dart';
 
 class _StateVm extends StateViewModel<int> {
@@ -39,6 +37,29 @@ class _LegacyState extends State<_LegacyStateful>
     expect(vef, same(viewModelBinding));
     return Text('${vef.read(_stateSpec).state}');
   }
+}
+
+final _sharedSpec =
+    ViewModelSpec<_StateVm>(builder: _StateVm.new, key: 'shared');
+
+class _StatelessHost extends StatelessWidget with ViewModelStatelessMixin {
+  _StatelessHost();
+  @override
+  Widget build(BuildContext context) =>
+      Text('${viewModelBinding.watch(_sharedSpec).state}');
+}
+
+class _StatefulHost extends StatefulWidget {
+  const _StatefulHost();
+  @override
+  State<_StatefulHost> createState() => _StatefulHostState();
+}
+
+class _StatefulHostState extends State<_StatefulHost>
+    with ViewModelStateMixin<_StatefulHost> {
+  @override
+  Widget build(BuildContext context) =>
+      Text('${viewModelBinding.watch(_sharedSpec).state}');
 }
 
 class _Provider with ViewModelBindingPauseProvider {
@@ -106,6 +127,48 @@ void main() {
     });
   }
 
+  for (final stateless in [true, false]) {
+    final kind = stateless ? 'stateless' : 'stateful';
+    _StateVm sharedVm() => ViewModel.readCached<_StateVm>(key: 'shared');
+    // The second child builds after the first one, in the same frame.
+    Widget app(Widget first, VoidCallback onSecondBuild) => Directionality(
+          textDirection: TextDirection.ltr,
+          child: Column(children: [
+            first,
+            Builder(builder: (_) {
+              onSecondBuild();
+              return const SizedBox.shrink();
+            }),
+          ]),
+        );
+    Widget host() => stateless ? _StatelessHost() : const _StatefulHost();
+
+    testWidgets(
+        'a $kind host shows a change made during build in a later frame',
+        (tester) async {
+      await tester.pumpWidget(app(host(), () => sharedVm().setValue(1)));
+      expect(tester.takeException(), isNull);
+      expect(find.text('0'), findsOneWidget);
+
+      await tester.pump();
+      expect(find.text('1'), findsOneWidget);
+    });
+
+    testWidgets('a $kind host removed in that frame is not refreshed',
+        (tester) async {
+      await tester.pumpWidget(app(host(), () {}));
+      final vm = sharedVm();
+      var wasAlive = false;
+      await tester.pumpWidget(app(const SizedBox.shrink(), () {
+        wasAlive = !vm.isDisposed;
+        vm.setValue(1);
+      }));
+      expect(wasAlive, isTrue);
+      expect(vm.isDisposed, isTrue);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   test('pause stream errors preserve the last state and later transitions',
       () async {
     final errors = <(Object, ErrorType)>[];
@@ -123,13 +186,14 @@ void main() {
     );
     addTearDown(controller.dispose);
     final failure = StateError('pause source');
-    provider.events.add(true);
-    provider.events.addError(failure, StackTrace.current);
-    provider.events.add(false);
-    await Future<void>.delayed(Duration.zero);
+    for (final isPaused in [true, false]) {
+      provider.events.add(isPaused);
+      provider.events.addError(failure, StackTrace.current);
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.isPaused, isPaused);
+    }
     expect(transitions, [true, false]);
-    expect(controller.isPaused, isFalse);
-    expect(errors, [(failure, ErrorType.pauseResume)]);
+    expect(errors, List.filled(2, (failure, ErrorType.pauseResume)));
     controller.dispose();
     expect(provider.disposed, isTrue);
   });
@@ -158,18 +222,15 @@ void main() {
     expect(errors, [failure]);
   });
 
-  test('app hidden and resumed states produce pause and resume events',
-      () async {
-    final provider = AppPauseProvider();
-    final states = <bool>[];
-    final subscription = provider.onPauseStateChanged.listen(states.add);
+  test('a disposed binding stops listening to a provider that outlives it', () {
+    final provider = _Provider();
     addTearDown(provider.dispose);
-    addTearDown(subscription.cancel);
-    AppLifecycleObserver().didChangeAppLifecycleState(AppLifecycleState.hidden);
-    AppLifecycleObserver()
-        .didChangeAppLifecycleState(AppLifecycleState.resumed);
-    await Future<void>.delayed(Duration.zero);
-    expect(states, [true, false]);
+    final owner = _Owner()..addPauseProvider(provider);
+    addTearDown(owner.dispose);
+    expect(provider.events.hasListener, isTrue);
+
+    owner.dispose();
+    expect(provider.events.hasListener, isFalse);
   });
 
   test('popping a route pauses its lifecycle provider', () async {

@@ -7,7 +7,6 @@
 /// more focused on its core responsibilities.
 library;
 
-import 'dart:async';
 import 'dart:collection';
 
 import 'package:meta/meta.dart' show internal;
@@ -17,7 +16,13 @@ import 'package:view_model/src/view_model/view_model_binding.dart';
 
 import 'state_store.dart';
 
-const _bindingKey = #view_model_binding;
+/// Binding whose resolution is running a ViewModel builder right now.
+///
+/// Resolution is synchronous, so a plain variable is enough. A Zone value would
+/// also be captured by every timer, stream subscription and Future the
+/// ViewModel starts in its constructor, keeping this binding and its page
+/// reachable for as long as that work lives.
+ViewModelBinding? _resolvingBinding;
 
 /// Called when the ordered owner list of a ViewModel changes.
 ///
@@ -49,10 +54,16 @@ class _OwnerListener {
   final ViewModelOwnerDelta? delta;
 }
 
-/// Runs the given [body] in a zone with the provided [binding].
+/// Runs the synchronous [body] with [binding] as its construction context.
 /// This makes the binding available for dependency resolution.
 R runWithBinding<R>(R Function() body, ViewModelBinding binding) {
-  return runZoned(body, zoneValues: {_bindingKey: binding});
+  final previous = _resolvingBinding;
+  _resolvingBinding = binding;
+  try {
+    return body();
+  } finally {
+    _resolvingBinding = previous;
+  }
 }
 
 /// Handler class responsible for managing ViewModel dependencies.
@@ -100,9 +111,8 @@ class ViewModelBindingHandler {
 
   /// Ordered bindings that currently own this ViewModel.
   ///
-  /// [primaryOwner] is retained for inbound ownership diagnostics and Zone
-  /// compatibility. Nested dependencies use the ViewModel generation's
-  /// own stable dependency binding.
+  /// [primaryOwner] is retained for inbound ownership diagnostics. Nested
+  /// dependencies use the ViewModel generation's own stable dependency binding.
   @internal
   List<ViewModelBinding> get owners =>
       List<ViewModelBinding>.unmodifiable(_refSources.keys);
@@ -120,18 +130,18 @@ class ViewModelBindingHandler {
   ///
   /// `Store` calls the builder before the resulting instance can receive its
   /// first `addRef`, so constructor/onCreate dependency access falls back to
-  /// the binding carried by the current construction Zone.
+  /// the binding that is resolving it.
   @internal
   List<ViewModelBinding> get constructionExternalOwners {
     final current = externalOwners;
     if (current.isNotEmpty) return current;
-    final zoneBinding = Zone.current[_bindingKey] as ViewModelBinding?;
-    if (zoneBinding == null ||
-        zoneBinding.isDisposed ||
-        zoneBinding.isDependencyBinding) {
+    final resolving = _resolvingBinding;
+    if (resolving == null ||
+        resolving.isDisposed ||
+        resolving.isDependencyBinding) {
       return const [];
     }
-    return <ViewModelBinding>[zoneBinding];
+    return <ViewModelBinding>[resolving];
   }
 
   /// The current binding used to resolve nested ViewModel dependencies.
@@ -233,8 +243,7 @@ class ViewModelBindingHandler {
   }
 
   ViewModelBinding get binding {
-    final r =
-        (primaryOwner ?? (Zone.current[_bindingKey] as ViewModelBinding?));
+    final r = primaryOwner ?? _resolvingBinding;
     if (r == null) {
       throw ViewModelError(
         'No binding available. ViewModel must be '
