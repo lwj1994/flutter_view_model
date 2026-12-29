@@ -1193,10 +1193,7 @@ class _Collisions {
       unit.unit.accept(_writes);
     }
     final groups =
-        <
-          (Element, InterfaceElement?, InterfaceElement, FunctionBody?),
-          List<_Site>
-        >{};
+        <(Element, Element?, DartType, FunctionBody?), List<_Site>>{};
     void visit(MethodInvocation node) {
       if (!_calls(node, _resolveMethods)) return;
       final type = node.staticType;
@@ -1213,13 +1210,15 @@ class _Collisions {
       }
       if (spec == null || !_keys.isUnkeyed(spec)) return;
       // Classes that inherit one field have a binding each.
-      final owner = scope is FieldElement ? _enclosingType(node) : null;
+      final owner = scope is FieldElement ? _receiver(node) : null;
       final function = node.thisOrAncestorOfType<FunctionBody>();
       final places = _replacementsOf(scope)[function] ?? const <AstNode>[];
       final before = places.where((it) => it.end <= node.offset).length;
       // Every function can find another binding in a variable that is replaced.
       final within = _isReplaced(scope) ? function : null;
-      groups.putIfAbsent((scope, owner, type.element, within), () => []).add((
+      // At run time, an extension type is the type that it wraps.
+      final erased = type.extensionTypeErasure;
+      groups.putIfAbsent((scope, owner, erased, within), () => []).add((
         node: node,
         spec: (spec, arguments?.toSource()),
         varies: arguments != null && _varies(arguments, scope),
@@ -1229,7 +1228,9 @@ class _Collisions {
       ));
     }
 
-    context.currentUnit?.unit.accept(_Invocations(visit));
+    for (final unit in context.allUnits) {
+      unit.unit.accept(_Invocations(visit));
+    }
     for (final MapEntry(key: (_, _, type, _), value: group) in groups.entries) {
       for (final site in group) {
         // The first resolution that can go through the same binding. One function
@@ -1241,10 +1242,23 @@ class _Collisions {
                     it.before == 0 && site.after == 0,
         );
         if (site.varies || site.spec != first.spec) {
-          sites[site.node] = type.displayName;
+          sites[site.node] = type.getDisplayString();
         }
       }
     }
+  }
+
+  /// The class or mixin that `this` is at [node], also in an extension on it.
+  static Element? _receiver(AstNode node) {
+    final extension = node
+        .thisOrAncestorOfType<ExtensionDeclaration>()
+        ?.declaredFragment
+        ?.element;
+    return switch (extension?.extendedType) {
+      null => _enclosingType(node),
+      InterfaceType(:final element) => element,
+      _ => extension,
+    };
   }
 
   /// The binding a resolution goes through: one owner type for its own

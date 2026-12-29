@@ -8,6 +8,7 @@ const _framework = '''
 mixin ViewModel {}
 class ViewModelBinding {
   T read<T extends ViewModel>(ViewModelSpec<T> spec) => throw spec;
+  T watch<T extends ViewModel>(ViewModelSpec<T> spec) => throw spec;
 }
 class ViewModelSpec<T extends ViewModel> {
   ViewModelSpec({
@@ -190,5 +191,38 @@ A get a => $call;
 
     expect(analyses, 1);
     expect(file('lib/a.dart').readAsStringSync(), source);
+  });
+
+  test('fixes that undo each other end', () async {
+    const call = 'binding.watch(aSpec)';
+    const source =
+        '''
+import 'package:view_model/view_model.dart';
+class A with ViewModel {}
+final aSpec = ViewModelSpec(builder: A.new);
+final binding = ViewModelBinding();
+final a = $call;
+''';
+    var analyses = 0;
+
+    final summary = await fixAll(
+      root,
+      analyze: (_) async {
+        analyses++;
+        write('lib/a.dart', source);
+        return [
+          ReportedDiagnostic(
+            'view_model_cached_instance',
+            file('lib/a.dart').path,
+            source.indexOf(call),
+            call.length,
+          ),
+        ];
+      },
+    );
+
+    expect(analyses, 3);
+    expect(summary.fixes, hasLength(2));
+    expect(summary.remaining, hasLength(1));
   });
 }

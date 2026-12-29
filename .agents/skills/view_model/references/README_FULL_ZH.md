@@ -38,7 +38,8 @@ plugins:
 
 重启 IDE 分析服务，并从包根目录运行 `dart analyze --fatal-infos --fatal-warnings`，
 不要仅指定子目录。默认的十一条 warning 可单独关闭；`view_model_cached_lookup` 是需在
-`diagnostics` 中设为 `true` 才启用的 info。类型循环提醒不能替代运行时判环。
+`diagnostics` 中设为 `true` 才启用的 info。有意的例外优先用局部 ignore，并写注释说明原因。
+类型循环提醒不能替代运行时判环。
 完整英文接入说明、规则编号和扫描边界见
 [plugin guide](https://github.com/lwj1994/flutter_view_model/tree/main/packages/view_model_lint)。
 

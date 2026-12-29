@@ -340,79 +340,51 @@ class ViewModelSpecGenerator extends GeneratorForAnnotation<GenSpec> {
         '${parameterTypes.join(', ')}>';
   }
 
-  /// Read annotation argument source texts for key/tag.
-  Map<String, String?> _readAnnotationArgs(ClassElement el) {
+  /// The source of each argument of the `@GenSpec` annotation.
+  Map<String, String> _readAnnotationArgs(ClassElement el) {
     final metadata = (el.metadata is Iterable)
         ? (el.metadata as Iterable)
         : ((el.metadata as dynamic).annotations as Iterable);
     for (final meta in metadata) {
       final src = (meta as dynamic).toSource() as String;
-      if (_isGenSpecAnnotationSource(src)) {
-        final key = _extractArg(src, 'key');
-        final tag = _extractArg(src, 'tag');
-        final aliveForever = _extractArg(src, 'aliveForever');
-        return {'key': key, 'tag': tag, 'aliveForever': aliveForever};
-      }
+      if (_isGenSpecAnnotationSource(src)) return _namedArguments(src);
     }
-    return {'key': null, 'tag': null, 'aliveForever': null};
+    return const {};
   }
 
-  String? _extractArg(String src, String name) {
-    final startMatch = RegExp(name + r"\s*:").firstMatch(src);
-    if (startMatch == null) return null;
-    var i = startMatch.end;
-
-    while (i < src.length && _isWhitespace(src[i])) {
-      i++;
-    }
-
-    final sb = StringBuffer();
-    final delimiters = <String>[];
-    String? stringQuote;
-    bool isRawString = false;
-
-    while (i < src.length) {
-      final ch = src[i];
-
-      if (stringQuote != null) {
-        sb.write(ch);
-        if (ch == stringQuote &&
-            (isRawString || !_isEscapedStringCharacter(src, i))) {
-          stringQuote = null;
-          isRawString = false;
-        }
-        i++;
+  /// Splits the arguments of an annotation at the commas between them. Those
+  /// inside a string or a nested expression belong to that argument.
+  Map<String, String> _namedArguments(String source) {
+    const pairs = {'(': ')', '[': ']', '{': '}', '<': '>'};
+    // `toSource` writes a space after a `<` that compares values. Type
+    // arguments have one only before a function type without a return type.
+    final opening = RegExp(r'[(\[{]|<(?! (?!Function\b)|[<=])');
+    final arguments = <String, String>{};
+    final closing = <String>[];
+    var start = source.indexOf('(') + 1;
+    var i = start;
+    while (start > 0 && i < source.length) {
+      final ch = source[i];
+      if (ch == "'" || ch == '"') {
+        i = _stringEnd(source, i);
         continue;
       }
-
-      if (ch == '\'' || ch == '"') {
-        stringQuote = ch;
-        isRawString = _isRawStringStart(src, i);
-        sb.write(ch);
-        i++;
-        continue;
-      }
-
-      if (_isOpeningDelimiter(ch)) {
-        delimiters.add(ch);
-      } else if (_isClosingDelimiter(ch)) {
-        if (delimiters.isEmpty) {
-          if (ch == ')') {
-            break;
-          }
-        } else if (_matchesDelimiter(delimiters.last, ch)) {
-          delimiters.removeLast();
+      if (source.startsWith(opening, i)) {
+        closing.add(pairs[ch]!);
+      } else if (closing.isNotEmpty) {
+        if (ch == closing.last) closing.removeLast();
+      } else if (ch == ',' || ch == ')') {
+        final colon = source.indexOf(':', start);
+        if (colon >= 0 && colon < i) {
+          arguments[source.substring(start, colon).trim()] =
+              source.substring(colon + 1, i).trim();
         }
-      } else if (ch == ',' && delimiters.isEmpty) {
-        break;
+        if (ch == ')') break;
+        start = i + 1;
       }
-
-      sb.write(ch);
       i++;
     }
-
-    final expr = sb.toString().trim();
-    return expr.isEmpty ? null : expr;
+    return arguments;
   }
 
   bool _isGenSpecAnnotationSource(String source) {
@@ -421,32 +393,6 @@ class ViewModelSpecGenerator extends GeneratorForAnnotation<GenSpec> {
 
   bool _isWhitespace(String ch) {
     return ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t';
-  }
-
-  // NOTE: `<`/`>` are treated as paired delimiters to support generic type
-  // arguments in annotation values (e.g. `const <String>['a']`). This is safe
-  // because comparison operators should not appear in const annotation args.
-  bool _isOpeningDelimiter(String ch) {
-    return ch == '(' || ch == '[' || ch == '{' || ch == '<';
-  }
-
-  bool _isClosingDelimiter(String ch) {
-    return ch == ')' || ch == ']' || ch == '}' || ch == '>';
-  }
-
-  bool _matchesDelimiter(String opening, String closing) {
-    return (opening == '(' && closing == ')') ||
-        (opening == '[' && closing == ']') ||
-        (opening == '{' && closing == '}') ||
-        (opening == '<' && closing == '>');
-  }
-
-  bool _isEscapedStringCharacter(String source, int index) {
-    var backslashCount = 0;
-    for (var i = index - 1; i >= 0 && source[i] == r'\'; i--) {
-      backslashCount++;
-    }
-    return backslashCount.isOdd;
   }
 
   bool _isRawStringStart(String source, int quoteIndex) {

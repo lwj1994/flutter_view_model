@@ -19,13 +19,24 @@ class _ConstructionIdentity {
   String get description => isImplicit ? '$type(unkeyed)' : '$type($key)';
 }
 
-class ConstructionTransaction {
+/// Belongs to one run of a builder that returns a [T].
+///
+/// The run can also use other ViewModels, or create a global one on the side.
+/// Those outlive it, so its result does not apply to them.
+class ConstructionTransaction<T> {
+  ConstructionTransaction(this._enclosing);
+
+  /// The run that this one is nested in.
+  final ConstructionTransaction? _enclosing;
   final List<void Function()> _rollbacks = [];
   bool _completed = false;
-
-  /// Whether the builder threw.
-  bool get hasFailed => _hasFailed;
   bool _hasFailed = false;
+
+  /// Whether the builder is running and [object] is what it builds.
+  bool isBuilding(Object object) => !_completed && object is T;
+
+  /// Whether the builder threw and [object] is what it was building.
+  bool hasFailedToBuild(Object object) => _hasFailed && object is T;
 
   void register(void Function() rollback) {
     if (_completed) return;
@@ -67,25 +78,33 @@ ConstructionTransaction? _activeConstructionTransaction;
 ConstructionTransaction? get activeConstructionTransaction =>
     _activeConstructionTransaction;
 
+/// The innermost running builder that builds [object], or null without one.
+ConstructionTransaction? runningBuildOf(Object object) {
+  var transaction = _activeConstructionTransaction;
+  while (transaction != null && !transaction.isBuilding(object)) {
+    transaction = transaction._enclosing;
+  }
+  return transaction;
+}
+
 /// Whether a builder of [type] is running.
 bool isConstructingViewModel(Type type) =>
     _activeConstructionLineage.any((ancestor) => ancestor.type == type);
 
 /// Runs one cache-miss builder in a checked, failure-atomic synchronous
 /// construction context.
-R runInViewModelConstruction<R>({
-  required Type type,
+R runInViewModelConstruction<T, R>({
   required Object key,
   required bool isImplicit,
   required R Function() body,
 }) {
   final cycle = _activeConstructionLineage.any((ancestor) {
-    if (ancestor.type != type) return false;
+    if (ancestor.type != T) return false;
     if (isImplicit) return true;
     return !ancestor.isImplicit && ancestor.key == key;
   });
   final current = _ConstructionIdentity(
-    type: type,
+    type: T,
     key: key,
     isImplicit: isImplicit,
   );
@@ -101,8 +120,8 @@ R runInViewModelConstruction<R>({
     );
   }
 
-  final transaction = ConstructionTransaction();
-  final previousTransaction = _activeConstructionTransaction;
+  final enclosing = _activeConstructionTransaction;
+  final transaction = ConstructionTransaction<T>(enclosing);
   _activeConstructionTransaction = transaction;
   _activeConstructionLineage.add(current);
   try {
@@ -114,6 +133,6 @@ R runInViewModelConstruction<R>({
     rethrow;
   } finally {
     _activeConstructionLineage.removeLast();
-    _activeConstructionTransaction = previousTransaction;
+    _activeConstructionTransaction = enclosing;
   }
 }

@@ -129,8 +129,20 @@ class ViewModelSpecWithArg<T extends ViewModel, A> {
     super.setUp();
   }
 
-  Future<void> check(String source) async {
-    var content = "import 'package:view_model/view_model.dart';\n";
+  Future<void> check(String source, {String? part}) async {
+    final (content, diagnostics) = _marked(
+      "import 'package:view_model/view_model.dart';\n$source",
+    );
+    final inPart = _marked("part of 'test.dart';\n$part");
+    final path = '$testPackageLibPath/part.dart';
+    if (part != null) newFile(path, inPart.$1);
+    await assertDiagnostics(content, diagnostics);
+    if (part != null) await assertDiagnosticsInFile(path, inPart.$2);
+  }
+
+  /// [source] without its marks, and the diagnostics that they expect.
+  (String, List<ExpectedDiagnostic>) _marked(String source) {
+    var content = '';
     final diagnostics = <ExpectedDiagnostic>[];
     while (source.contains('[[')) {
       final start = source.indexOf('[[');
@@ -141,8 +153,7 @@ class ViewModelSpecWithArg<T extends ViewModel, A> {
       content += marked;
       source = source.substring(end + 2);
     }
-    content += source;
-    await assertDiagnostics(content, diagnostics);
+    return (content + source, diagnostics);
   }
 
   /// Expects compile errors in [source], and nothing from a rule. The analyzer
@@ -497,6 +508,13 @@ class Host with ViewModel {
       'viewModelBinding.read(ChildFactory(id))',
       'viewModelBinding.read(ViewModelSpec(builder: () => Child(id), key: id))',
       'this.viewModelBinding.read(spec(viewModelBinding.read(spec(1)).id))',
+      'viewModelBinding.read(spec(pair))',
+      'viewModelBinding.read(spec(this.lazy))',
+      'viewModelBinding.read(spec(parent.id))',
+      'viewModelBinding.read(spec(hidden))',
+      'viewModelBinding.read(spec(code))',
+      'viewModelBinding.read(spec(counted))',
+      'viewModelBinding.read(spec(switch (parent) { Page(:final id) => id }))',
     ];
     await check(_callSource(calls));
 
@@ -523,11 +541,21 @@ class Host with ViewModel {
         'viewModelBinding.read(ViewModelSpec(builder: Child.new, key: Object()))',
         'viewModelBinding.readCached<Child>(key: next())',
         'newBinding().read(spec(1))',
+        'viewModelBinding.read(spec(nextId))',
+        'viewModelBinding.read(spec(this.created))',
+        'viewModelBinding.read(spec(parent.created))',
+        'viewModelBinding.read(spec(assigned))',
+        'viewModelBinding.read(spec(local))',
+        'viewModelBinding.read(spec(later))',
+        'viewModelBinding.read(spec(numbers))',
+        'viewModelBinding.read(spec(-count++))',
+        'viewModelBinding.read(spec(caught))',
+        'viewModelBinding.read(spec(switch (parent) { Page(:final local) => local }))',
       ]),
     );
 
     final fixed = await applyFixes(ViewModelRuleKind.cachedInstance, result);
-    expect(fixed, hasLength(13));
+    expect(fixed, hasLength(23));
     expect(fixed, everyElement(isNull));
   }
 
@@ -549,11 +577,46 @@ class ChildFactory extends ViewModelFactory<Child> {
 }
 var count = 0;
 Object next() => Object();
+String get nextId => 'draft-\${count++}';
 ViewModelBinding newBinding() => ViewModelBinding();
 class Page with ViewModelStateMixin {
   Page(this.id, this.ids);
   final Object? id;
   final List<Object> ids;
+  Page get parent => ids.isEmpty ? this : parent;
+  Object? get pair {
+    final first = ids.first;
+    return (id, first);
+  }
+  Object? _lazy;
+  Object get lazy => _lazy ??= next();
+  Object get assigned => _lazy = 1;
+  Object get created => (pair, '\$nextId');
+  bool get hidden => !(id is int) && super.hashCode > 0;
+  String get code => switch (id) {
+    null => throw Exception('no id'),
+    _ => 'item-' '\$id',
+  };
+  Object? get counted {
+    Object? last;
+    for (var i = 0; i < ids.length; i++) {
+      last = ids[i];
+    }
+    return last ??= -count;
+  }
+  Object get local {
+    Object? value;
+    return value ??= next();
+  }
+  Object get caught {
+    try {
+      throw Object();
+    } catch (error) {
+      return error;
+    }
+  }
+  Future<int> get later async => 1;
+  Iterable<int> get numbers sync* { yield 1; }
 ${[for (final (index, call) in calls.indexed) '  late final field$index = [[$call]];'].join('\n')}
 }
 ''';
@@ -1371,6 +1434,27 @@ Item resolve(ViewModelBinding binding, ViewModelSpecWithArg<Item, String> spec,
     String id) => binding.read(spec(id));
 ''');
 
+  Future<void> test_every_file_of_a_library() => check(
+    '''
+part 'part.dart';
+class Item with ViewModel { Item(String id); }
+final itemSpec = ViewModelSpec.arg<Item, String>(builder: Item.new);
+final binding = ViewModelBinding();
+Item get shared => binding.read(itemSpec('a'));
+class InLibrary with ViewModel {
+  Item get a => viewModelBinding.read(itemSpec('a'));
+  Item get b => [[viewModelBinding.read(itemSpec('b'))]];
+}
+''',
+    part: '''
+Item get sharedInPart => [[binding.read(itemSpec('b'))]];
+class InPart with ViewModel {
+  Item get a => viewModelBinding.read(itemSpec('a'));
+  Item get b => [[viewModelBinding.read(itemSpec('b'))]];
+}
+''',
+  );
+
   Future<void> test_loops_that_take_their_element_apart() => check('''
 class Item with ViewModel { Item(String id); }
 final itemSpec = ViewModelSpec.arg<Item, String>(builder: Item.new);
@@ -1591,6 +1675,13 @@ class Second extends Base {
   Item get item => binding.read(itemSpec('b'));
   Item get other => [[binding.read(itemSpec('c'))]];
 }
+class Third extends Base {}
+extension on First { Item get late => [[binding.read(itemSpec('b'))]]; }
+extension on Third { Item get item => binding.read(itemSpec('a')); }
+extension Late on Third { Item get late => [[binding.read(itemSpec('b'))]]; }
+extension Any<T extends Third> on T {
+  Item get any => binding.read(itemSpec('c'));
+}
 Item first() => current.read(itemSpec('a'));
 Item second() => current.read(itemSpec('b'));
 void both() {
@@ -1600,6 +1691,27 @@ void both() {
 Item third() => [[app.read(itemSpec('a'))]];
 Item fourth() => [[app.read(itemSpec('b'))]];
 ''');
+  }
+
+  Future<void> test_type_arguments_are_part_of_the_identity() async {
+    await check('''
+class Box<T> with ViewModel {}
+extension type UserId(String value) {}
+final ints = ViewModelSpec<Box<int>>(builder: Box.new);
+final texts = ViewModelSpec<Box<String>>(builder: Box.new);
+final moreTexts = ViewModelSpec<Box<String>>(builder: Box.new);
+final ids = ViewModelSpec<Box<UserId>>(builder: Box.new);
+class Page with ViewModelStateMixin {
+  Box<int> get a => viewModelBinding.read(ints);
+  Box<String> get b => viewModelBinding.read(texts);
+  Box<String> get c => [[viewModelBinding.read(moreTexts)]];
+  Box<UserId> get d => [[viewModelBinding.read(ids)]];
+}
+''');
+    expect(result.diagnostics.map((it) => it.message), [
+      startsWith('Unkeyed Box<String> resolutions'),
+      startsWith('Unkeyed Box<String> resolutions'),
+    ]);
   }
 
   Future<void> test_imported_specs() async {

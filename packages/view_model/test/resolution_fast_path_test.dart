@@ -94,6 +94,27 @@ void main() {
       expect(binding.read(spec), same(next));
     });
 
+    // The way that a service locator is wrapped in a spec.
+    test('a builder can return an instance that another page disposed', () {
+      _CounterVM? located;
+      final spec = ViewModelSpec<_CounterVM>(
+        builder: () => located ??= _CounterVM(),
+      );
+      final closed = _CountingBinding();
+      final open = _CountingBinding();
+      final next = _CountingBinding();
+      addTearDown(open.dispose);
+      addTearDown(next.dispose);
+
+      final vm = closed.read(spec);
+      expect(open.watch(spec), same(vm));
+      closed.dispose();
+      expect(vm.isDisposed, isTrue);
+
+      expect(open.watch(spec), same(vm));
+      expect(next.watch(spec), same(vm));
+    });
+
     test('runtime reset invalidates cached resolutions', () {
       final spec = ViewModelSpec<_CounterVM>(builder: _CounterVM.new);
       final binding = _CountingBinding();

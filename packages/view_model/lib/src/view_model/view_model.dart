@@ -152,15 +152,16 @@ mixin class ViewModel
       );
     }
     var binding = _dependencyBinding;
-    if (binding == null) {
+    // The scope of a failed builder run is disposed.
+    if (binding == null || binding.isDisposed) {
+      final ownBuild = _ownBuild;
       binding = _dependencyBinding = ViewModelDependencyBinding(
         parent: this,
         parentHandler: refHandler,
+        isBeingBuilt: ownBuild != null,
         onDependencyUpdate: _handleDependencyUpdate,
       );
-      // Only a failure of its own builder ends this scope. The builder that
-      // runs now can belong to a ViewModel that merely uses this one.
-      _construction?.register(binding.dispose);
+      ownBuild?.register(binding.dispose);
     }
     // Accessing a dependency scope is enough to make the virtual binding
     // visible in DevTools, even before it resolves its first child.
@@ -364,8 +365,21 @@ mixin class ViewModel
   /// initialization via [initialize].
   static ViewModelConfig get config => _config;
 
-  final _autoDisposeController = AutoDisposeController();
-  final _construction = activeConstructionTransaction;
+  final _autoDisposeController = AutoDisposeController._();
+
+  /// The builder run that created this ViewModel, and then the one that
+  /// returned it.
+  ConstructionTransaction? _construction = activeConstructionTransaction;
+
+  /// The builder run that builds this ViewModel right now. If it fails, nothing
+  /// else releases what this ViewModel holds.
+  ConstructionTransaction? get _ownBuild {
+    final construction = _construction;
+    return construction != null && construction.isBuilding(this)
+        ? construction
+        : null;
+  }
+
   ViewModelDependencyBinding? _dependencyBinding;
 
   @internal
@@ -373,16 +387,28 @@ mixin class ViewModel
       _dependencyBinding;
   bool _isCleanedUp = false;
 
-  // The rollback of a failed builder has already released what it registered,
-  // and nothing disposes the ViewModel later.
-  bool get _isDisposed => _isCleanedUp || (_construction?.hasFailed ?? false);
+  /// Whether the builder of this ViewModel threw. The rollback has then
+  /// released what it registered, and nothing disposes the ViewModel later.
+  bool get _hasFailedToBuild => _construction?.hasFailedToBuild(this) ?? false;
+
+  /// Whether a call that uses this ViewModel comes too late.
+  ///
+  /// A later builder can use the object of a failed one again, for example one
+  /// that a service locator keeps. The object then belongs to that builder.
+  bool get _isDisposed {
+    if (_isCleanedUp || !_hasFailedToBuild) return _isCleanedUp;
+    final running = runningBuildOf(this);
+    if (running == null) return true;
+    _construction = running;
+    return false;
+  }
 
   /// Returns `true` if this ViewModel has been disposed, or if its builder
   /// failed.
   ///
   /// Once disposed, the ViewModel should not be used and will throw errors if
   /// methods are called on it.
-  bool get isDisposed => _isDisposed;
+  bool get isDisposed => _isCleanedUp || _hasFailedToBuild;
 
   /// Returns `true` if this ViewModel has any active listeners.
   ///
@@ -459,8 +485,12 @@ mixin class ViewModel
   @protected
   void addDispose(Function() block) {
     _autoDisposeController.addDispose(block);
-    // The earlier callbacks have already run, so this runs only the new one.
-    if (_isDisposed) _autoDisposeController.dispose();
+    if (_isDisposed) {
+      // The earlier callbacks have already run, so this runs only the new one.
+      _autoDisposeController.dispose();
+    } else {
+      _ownBuild?.register(_autoDisposeController.dispose);
+    }
   }
 
   /// Adds a listener to this ViewModel that will be called when
@@ -629,6 +659,7 @@ mixin class ViewModel
   void onCreate(InstanceArg arg) {
     _initDevtool();
     _instanceArg = arg;
+    _construction = activeConstructionTransaction;
     _notifyLifecycles(
       ErrorType.lifecycle,
       'onCreate',
@@ -997,11 +1028,14 @@ abstract class StateViewModel<T> with ViewModel {
 /// proper cleanup of resources.
 class AutoDisposeController {
   AutoDisposeController() {
-    // The ViewModel constructor may fail before a handle can own its cleanup.
+    // The ViewModel constructor may fail before anything owns this controller.
     // A successful construction commits this registration; normal disposal
     // still owns the callbacks retained below.
     activeConstructionTransaction?.register(dispose);
   }
+
+  /// For a ViewModel, which registers its cleanup with its own builder only.
+  AutoDisposeController._();
 
   final _disposeSet = <Function()>[];
 

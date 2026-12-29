@@ -51,15 +51,16 @@ Fixes:
   moment too.
 - A `PageRoutePauseProvider` follows every page route above its host, also one that
   is removed or replaced instead of popped, that has a dialog on top, or that
-  `Navigator.pages` moves. It also follows a host that moves to another route. The
-  host used to stay paused, or to keep updating under a page.
+  `Navigator.pages` moves to the top. It also follows a host that moves to another
+  route. The host used to stay paused, or to keep updating under a page.
 - A ViewModel can change while `runApp` builds the first tree, for example in the
   `initState` of a child. A debug build used to throw
   `setState() or markNeedsBuild() called during build`, and the widgets that watch
   the ViewModel kept its old state.
-- A ViewModel constructor that throws no longer ends the dependency scope of a
-  shared ViewModel that it used. The shared one could not resolve its
-  dependencies afterwards.
+- A ViewModel constructor that throws no longer affects another ViewModel that it
+  used. A shared one could not resolve its dependencies afterwards, and a global
+  one of another type that was created meanwhile lost what it had registered with
+  `addDispose`, such as a stream subscription.
 - A ViewModel whose constructor or builder threw counts as disposed. Async work
   that it had started could still resolve dependencies, which nothing released,
   and register cleanup, which nothing ran.
@@ -68,10 +69,13 @@ Fixes:
 - A constructor can change a ViewModel that a plain binding watches, and a recycled
   ViewModel can notify in `onUnbind`. The `onUpdate` of that binding used to run too
   early. If it resolved the ViewModel in question, that reported a circular
-  construction or a running `recycle`, and the refresh was lost.
+  construction or a running `recycle`, and the refresh was lost. It now runs after
+  the constructor. If it recycles the new ViewModel, the call that resolves it
+  returns the replacement.
 - A closed page no longer stays in memory as an owner of a ViewModel that it did
   not resolve itself. That happened when the constructor of its own ViewModel was
-  the first to use a dependency of an `aliveForever` ViewModel without owners.
+  the first to use a dependency of a global ViewModel of another type, or of an
+  `aliveForever` one without owners.
 - `watchCachesByTag` and `readCachesByTag` throw if a lifecycle hook of one result
   releases another. They used to return an instance that could be disposed.
 - A cached `ViewModelStatelessMixin` widget can leave the tree and return.

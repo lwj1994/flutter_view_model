@@ -728,3 +728,78 @@ class NestedInterpolation {
   final Map<String, String> params;
   NestedInterpolation(this.params);
 }
+
+// 37. the text of one argument names no other argument
+@ShouldGenerate(r'''
+final tagInKeySpec = ViewModelSpec.arg<TagInKey, String>(
+  builder: (String id) => TagInKey(id),
+  key: (String id) => 'tag:$id',
+);
+''')
+@GenSpec(key: r'tag:$id')
+class TagInKey {
+  final String id;
+  TagInKey(this.id);
+}
+
+@ShouldGenerate(r'''
+final keyInTagSpec = ViewModelSpec.arg<KeyInTag, String>(
+  builder: (String id) => KeyInTag(id),
+  tag: (String id) => 'monkey:$id',
+);
+''')
+@GenSpec(tag: r'monkey:$id')
+class KeyInTag {
+  final String id;
+  KeyInTag(this.id);
+}
+
+@ShouldGenerate(r'''
+final tagInCodeSpec = ViewModelSpec.arg<TagInCode, String>(
+  builder: (String id) => TagInCode(id),
+  key: (String id) => (id, tag: 5),
+);
+''')
+@GenSpec(key: Expression('(id, tag: 5)'))
+class TagInCode {
+  final String id;
+  TagInCode(this.id);
+}
+
+@ShouldGenerate(r"""
+final namesInTextSpec = ViewModelSpec<NamesInText>(
+  builder: () => NamesInText(),
+  key: 'it\'s, tag: 1',
+  tag: const <String, int>{'key: 1, tag': 2},
+);
+""")
+@GenSpec(key: '''it's, tag: 1''', tag: const <String, int>{'key: 1, tag': 2})
+class NamesInText {
+  NamesInText();
+}
+
+// 38. a comparison is no list of type arguments
+@ShouldGenerate(r'''
+final comparisonSpec = ViewModelSpec<Comparison>(
+  builder: () => Comparison(),
+  key: 1 < 2,
+  tag: 1 << 2 <= 4,
+);
+''')
+@GenSpec(key: 1 < 2, tag: 1 << 2 <= 4)
+class Comparison {
+  Comparison();
+}
+
+// Before a function type without a return type, `toSource` writes a space too.
+@ShouldGenerate(r'''
+final handlersSpec = ViewModelSpec<Handlers>(
+  builder: () => Handlers(),
+  key: <Function(int), String>{},
+  tag: 1,
+);
+''')
+@GenSpec(key: <Function(int), String>{}, tag: 1)
+class Handlers {
+  Handlers();
+}

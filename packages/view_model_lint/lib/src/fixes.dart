@@ -137,7 +137,7 @@ class _ConvertToGetter extends _ViewModelFix {
     if (initializer == null ||
         variable is! VariableDeclaration ||
         variable.initializer != initializer ||
-        !_isRepeatable(initializer) ||
+        !_isRepeatable(initializer, libraryResult) ||
         _usesParameter(initializer)) {
       return;
     }
@@ -579,9 +579,10 @@ bool _usesParameter(Expression expression) {
   );
 }
 
-/// Whether [expression] finds the same instance when it is evaluated again.
-bool _isRepeatable(Expression expression) {
-  final visitor = _Unrepeatable();
+/// Whether [expression], a part of [library], finds the same instance when it is
+/// evaluated again.
+bool _isRepeatable(Expression expression, ResolvedLibraryResult library) {
+  final visitor = _Unrepeatable(library);
   expression.accept(visitor);
   return !visitor.found;
 }
@@ -590,21 +591,33 @@ bool _isRepeatable(Expression expression) {
 /// a new object or the result of a function. As the argument of a spec, it can
 /// give every evaluation another key.
 class _Unrepeatable extends GeneralizingAstVisitor<void> {
+  final ResolvedLibraryResult library;
+  final _getters = <GetterElement>{};
   bool found = false;
+
+  _Unrepeatable(this.library);
 
   @override
   void visitExpression(Expression node) {
     final isRepeatable = switch (node) {
       Identifier() ||
       ThisExpression() ||
+      SuperExpression() ||
       PropertyAccess() ||
       IndexExpression() ||
       ParenthesizedExpression() ||
       AsExpression() ||
+      IsExpression() ||
       BinaryExpression() ||
       ConditionalExpression() ||
+      SwitchExpression() ||
+      AdjacentStrings() ||
       StringInterpolation() ||
       RecordLiteral() => true,
+      // Every run of a getter starts with new local variables.
+      CompoundAssignmentExpression(writeElement: LocalVariableElement()) =>
+        true,
+      PrefixExpression(:final operator) => !operator.type.isIncrementOperator,
       PostfixExpression(:final operator) => operator.type == TokenType.BANG,
       MethodInvocation() =>
         _isRetainable(node) || _specArgument(node.staticType) != null,
@@ -619,6 +632,50 @@ class _Unrepeatable extends GeneralizingAstVisitor<void> {
       found = true;
     }
   }
+
+  @override
+  void visitSimpleIdentifier(SimpleIdentifier node) => _read(node.element);
+
+  @override
+  void visitPatternField(PatternField node) {
+    _read(node.element);
+    super.visitPatternField(node);
+  }
+
+  // What a getter of another library does is unknown.
+  void _read(Element? element) {
+    final getter = element?.baseElement;
+    if (getter is! GetterElement ||
+        getter.library != library.element ||
+        !_getters.add(getter)) {
+      return;
+    }
+    final body = switch (library
+        .getFragmentDeclaration(getter.firstFragment)
+        ?.node) {
+      MethodDeclaration(:final body) => body,
+      FunctionDeclaration(:final functionExpression) => functionExpression.body,
+      _ => null,
+    };
+    if (body == null) return;
+    // Every call of such a getter returns a new future, stream, or iterable.
+    if (body.isAsynchronous || body.isGenerator) found = true;
+    body.accept(this);
+  }
+
+  // A variable that outlives the getter keeps the value that `??=` gives it.
+  @override
+  void visitAssignmentExpression(AssignmentExpression node) {
+    if (node.operator.type != TokenType.QUESTION_QUESTION_EQ ||
+        node.writeElement is LocalVariableElement) {
+      super.visitAssignmentExpression(node);
+    }
+  }
+
+  // It gives no value, but the getter can catch the object and return it.
+  @override
+  void visitThrowExpression(ThrowExpression node) =>
+      found |= node.thisOrAncestorOfType<TryStatement>() != null;
 
   @override
   void visitFunctionExpression(FunctionExpression node) {

@@ -169,7 +169,9 @@ The managed dependency graph must remain acyclic:
 Builder or constructor failure is atomic: tentative dependency scopes,
 children, listeners, and owner paths are rolled back, and the `addDispose`
 callbacks registered so far run. The ViewModel then counts as disposed, also for
-async work that its constructor started. An `onCreate` exception keeps the
+async work that its constructor started, unless a later builder uses the same
+object again. Other ViewModels that the builder used are not affected, nor is a
+global one of another type that it created. An `onCreate` exception keeps the
 existing lifecycle policy: it is reported through `ViewModelConfig.onError`, or
 `FlutterError.reportError` when no handler is set, and the constructed instance
 stays in use.

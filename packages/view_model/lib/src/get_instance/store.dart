@@ -208,8 +208,7 @@ class Store<T> implements RecyclableInstanceStore {
     // failed builder releases dependency scopes created before the error and
     // leaves no partially cached instance behind. An onCreate error is only
     // reported: the constructed instance is cached and stays in use.
-    final create = runInViewModelConstruction<InstanceHandle<T>>(
-      type: T,
+    final create = runInViewModelConstruction<T, InstanceHandle<T>>(
       key: realKey,
       isImplicit: realKey is ViewModelPrivateKey,
       body: () {

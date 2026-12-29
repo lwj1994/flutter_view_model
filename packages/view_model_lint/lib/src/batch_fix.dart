@@ -81,11 +81,12 @@ Future<List<ReportedDiagnostic>> analyzeWithDart(String root) async {
 /// Fixes are computed from one analysis of the package. Edits that would
 /// touch the same text, insert at the same position, or add the same variable
 /// or key are deferred to the next round so each fix sees the code the previous
-/// ones produced.
+/// ones produced. A round fixes at least one diagnostic, so [maxRounds] follows
+/// their number by default. It ends fixes that undo each other.
 Future<FixSummary> fixAll(
   String root, {
   bool apply = true,
-  int maxRounds = 100,
+  int? maxRounds,
   DiagnosticSource analyze = analyzeWithDart,
   void Function(AppliedFix fix)? onFix,
 }) async {
@@ -94,7 +95,9 @@ Future<FixSummary> fixAll(
   };
   final fixes = <AppliedFix>[];
   var diagnostics = await analyze(root);
-  for (var round = 0; round < maxRounds; round++) {
+  // A fix can bring up a diagnostic of its own.
+  final rounds = maxRounds ?? 2 * diagnostics.length;
+  for (var round = 0; round < rounds; round++) {
     final fixable = diagnostics.where((d) => kinds.containsKey(d.code));
     final byFile = <String, List<ReportedDiagnostic>>{};
     for (final diagnostic in fixable) {

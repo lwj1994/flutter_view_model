@@ -117,10 +117,11 @@ be a type parameter, as in `late final VM viewModel` of a base page class with
 
 Quick fix: a `final` or `late final` field, or a top-level variable, becomes a
 getter. It is not offered where every access could resolve another instance: if
-an argument is a new object, as in `read(itemSpec(Object()))`, or the result of a
-function, store that argument in a field first. Nor is it offered for a private
-field that the library reads as a promoted type, as after `if (_auth != null)`,
-because Dart does not promote getters.
+an argument is a new object, as in `read(itemSpec(Object()))`, the result of a
+function, or a getter of the library that creates a value, store that argument in
+a field first. The fix cannot tell what a getter of another library does. Nor is
+it offered for a private field that the library reads as a promoted type, as after
+`if (_auth != null)`, because Dart does not promote getters.
 
 **Bad**
 
@@ -378,10 +379,10 @@ class ReportViewModel with ViewModel {
 
 ## `view_model_identity_collision`
 
-Instance identity is the ViewModel type plus the key. Within one binding,
-every unkeyed resolution of a type returns the first instance created. Two
-different specs, or one parameterized spec called with different arguments,
-silently share that instance.
+Instance identity is the ViewModel type, including its type arguments, plus the
+key. Within one binding, every unkeyed resolution of a type returns the first
+instance created. Two different specs, or one parameterized spec called with
+different arguments, silently share that instance.
 
 **Bad**
 

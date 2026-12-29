@@ -871,24 +871,32 @@ mixin class ViewModelBinding implements ViewModelBindingInterface {
       final tag = factory.tag();
       // One propagation: a constructor can change a ViewModel that a binding
       // watches, whose refresh may resolve this one and has to find it.
-      final handle = runInViewModelUpdateTransaction(
-        () => runWithBinding(
-          () {
-            // The controller performs bind + addRef + handle listener.
-            return _instanceController.getHandle<VM>(
-              factory: InstanceFactory<VM>(
-                arg: InstanceArg(
-                  key: key,
-                  tag: tag,
-                  aliveForever: aliveForever,
-                ),
-                builder: factory.build,
-              ),
-            );
-          },
-          viewModelBinding,
-        ),
-      );
+      InstanceHandle<VM> resolve() => runInViewModelUpdateTransaction(
+            () => runWithBinding(
+              () {
+                // The controller performs bind + addRef + handle listener.
+                return _instanceController.getHandle<VM>(
+                  factory: InstanceFactory<VM>(
+                    arg: InstanceArg(
+                      key: key,
+                      tag: tag,
+                      aliveForever: aliveForever,
+                    ),
+                    builder: factory.build,
+                  ),
+                );
+              },
+              viewModelBinding,
+            ),
+          );
+      var handle = resolve();
+      // Such a refresh can also release or recycle this one, or dispose this
+      // binding. Once is enough, unless every refresh does it.
+      if (!isDisposed && !_holds(handle)) handle = resolve();
+      _requireNotDisposed<VM>();
+      if (!_holds(handle)) {
+        throw ViewModelError('$VM was released while it was being resolved.');
+      }
       res = handle.instance;
       _resolvedHandles[identity] = handle;
     }
@@ -906,13 +914,15 @@ mixin class ViewModelBinding implements ViewModelBindingInterface {
     return res;
   }
 
+  /// The instance itself can be disposed: a builder may return one object to
+  /// several handles, and the first one that ends disposes it.
+  bool _holds(InstanceHandle handle) =>
+      !handle.isDisposed && handle.containsDirectBinding(id);
+
   bool _ownsResolvedHandle(InstanceHandle handle) {
-    if (handle.isDisposed ||
-        handle.isRecycling ||
-        instanceManager.isResetting) {
+    if (!_holds(handle) || handle.isRecycling || instanceManager.isResetting) {
       return false;
     }
-    if (!handle.containsDirectBinding(id)) return false;
     final instance = handle.instance;
     return instance is ViewModel &&
         !instance.isDisposed &&
@@ -1225,10 +1235,15 @@ class ViewModelDependencyBinding extends ViewModelBinding {
   ViewModelDependencyBinding({
     required ViewModel parent,
     required ViewModelBindingHandler parentHandler,
+    required bool isBeingBuilt,
     required void Function(ViewModel dependency) onDependencyUpdate,
   })  : _parent = parent,
         _onDependencyUpdate = onDependencyUpdate {
-    _propagatedOwners.addAll(parentHandler.constructionExternalOwners);
+    _propagatedOwners.addAll(
+      isBeingBuilt
+          ? parentHandler.constructionExternalOwners
+          : parentHandler.externalOwners,
+    );
     _removeOwnerListener = parentHandler.addOwnerDeltaListener(
       (revision, owner, added) =>
           _ownersChanged(parentHandler, revision, owner, added),

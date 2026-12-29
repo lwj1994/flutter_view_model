@@ -18,14 +18,16 @@ Rules that can report more in existing code:
 - `view_model_selector_with_watch` also checks `StateViewModelSelector`, and
   `view_model_instance_handoff` also checks primary constructors.
 - `view_model_identity_collision` also sees a loop variable that a pattern
-  declares, as in `for (final (index, id) in ids.indexed)`.
+  declares, as in `for (final (index, id) in ids.indexed)`, and checks every file
+  of a library that has `part` files. It used to stop after the first one.
 
 False positives that are gone:
 
 - `view_model_identity_collision` no longer compares resolutions that go through
   different bindings: one that `setUp`, a loop, or a function creates for every
   run, one that the code replaces between two resolutions, for example through a
-  `restart()` function, or a binding field that two classes inherit.
+  `restart()` function, or a binding field that two classes inherit. Nor does it
+  compare a `Paged<User>` with a `Paged<Post>`; they are different types.
 - `view_model_undisposed_binding` sees a `dispose()` call behind `!`, a cast, or a
   cascade. It no longer reports a binding that a map, a record, a setter, a
   pattern, or a field of another library takes over, or
@@ -34,8 +36,8 @@ False positives that are gone:
   `runWithOverride`, as it did for `setProxy`, and a top-level or static spec that
   `?:` or a switch expression chooses.
 - `view_model_unmanaged_construction` accepts a builder that `?:` or a switch
-  expression chooses, a builder passed to a subclass of a spec or to a function
-  that returns a spec, and the `build` method of a mixin or an enum that
+  expression chooses, a `builder:` argument of a subclass of a spec or of a
+  function that returns a spec, and the `build` method of a mixin or an enum that
   implements `ViewModelFactory`.
 - `view_model_listen_in_build` no longer reports a ViewModel's own `listen` if the
   callback that it returns is kept, as in `_cancel = item.listen(...)`.
@@ -69,12 +71,13 @@ Quick fixes and the batch command:
   A `$` in the name of a spec is escaped in its key.
 - The `view_model_cached_instance` fix is no longer offered where a getter would
   not do the same: every access could resolve another instance, as with
-  `itemSpec(Object())`, or the library reads a private field as a promoted type,
-  as after `if (_auth != null)`. It is not offered either where the value reads a
+  `itemSpec(Object())` or a getter of the library that creates a value, or the
+  library reads a private field as a promoted type, as after
+  `if (_auth != null)`. It is not offered either where the value reads a
   primary constructor parameter that is not a field, or while the type of the
   spec is unresolved, for example before `build_runner` has run.
 - The batch command gives every variable and key that it adds in a library a name
-  of its own, and no longer stops after ten rounds. It also says when
+  of its own, and runs as many rounds as it takes, not ten. It also says when
   `dart analyze` reported nothing at all, because a plugin that is not enabled or
   cannot be downloaded looks the same.
 
