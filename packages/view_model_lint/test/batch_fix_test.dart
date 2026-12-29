@@ -161,6 +161,52 @@ final user = ViewModelSpec(builder: Session.new, aliveForever: true);
     );
   });
 
+  // Its binding is gone by then: a getter would throw.
+  test('a field that the cleanup of a ViewModel uses stays', () async {
+    const call = 'binding.read(aSpec)';
+    const field = 'late final a = $call;';
+    const source =
+        '''
+import 'package:view_model/view_model.dart';
+class A with ViewModel {}
+final aSpec = ViewModelSpec(builder: A.new);
+class First with ViewModel {
+  final binding = ViewModelBinding();
+  $field
+  void dispose() => print(a);
+}
+class Second with ViewModel {
+  final binding = ViewModelBinding();
+  $field
+  void run() => print(a);
+}
+''';
+    write('lib/a.dart', source);
+
+    final summary = await fixAll(
+      root,
+      analyze: (_) async => [
+        for (final match in field.allMatches(
+          file('lib/a.dart').readAsStringSync(),
+        ))
+          ReportedDiagnostic(
+            'view_model_cached_instance',
+            file('lib/a.dart').path,
+            match.start + field.indexOf(call),
+            call.length,
+          ),
+      ],
+    );
+
+    final second = source.lastIndexOf(field);
+    expect(
+      file('lib/a.dart').readAsStringSync(),
+      source.replaceFirst(field, 'A get a => $call;', second),
+    );
+    expect(summary.fixes, hasLength(1));
+    expect(summary.remaining, hasLength(1));
+  });
+
   test('a fix that changes nothing ends the rounds', () async {
     const call = 'binding.read<A>(aSpec)';
     const source =

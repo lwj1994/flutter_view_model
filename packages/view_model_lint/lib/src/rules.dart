@@ -16,6 +16,7 @@ import 'package:analyzer_plugin/utilities/fixes/fixes.dart';
 import 'package:analyzer_plugin/utilities/range_factory.dart';
 
 part 'fixes.dart';
+part 'late_uses.dart';
 
 enum ViewModelRuleKind {
   dependencyCycle,
@@ -537,19 +538,24 @@ bool _hasUnresolvedReceiver(Expression value) {
   return receiver != null && _isUnresolved(receiver);
 }
 
+/// The declaration of [element]: an implicit getter or setter has none but that
+/// of its variable.
+Element? _declared(Element? element) {
+  final declared = element?.baseElement;
+  return declared is PropertyAccessorElement && declared.isOriginVariable
+      ? declared.variable.baseElement
+      : declared;
+}
+
 /// The variable or explicit getter that an identifier-like expression reads.
 Element? _readElement(Expression? expression) {
   if (expression == null) return null;
-  final element = switch (_unwrap(expression)) {
+  return _declared(switch (_unwrap(expression)) {
     SimpleIdentifier(:final element) => element,
     PrefixedIdentifier(:final identifier) => identifier.element,
     PropertyAccess(:final propertyName) => propertyName.element,
     _ => null,
-  }?.baseElement;
-  if (element is PropertyAccessorElement && element.isOriginVariable) {
-    return element.variable.baseElement;
-  }
-  return element;
+  });
 }
 
 InterfaceElement? _enclosingType(AstNode node) {
@@ -1047,14 +1053,9 @@ class _Visitor extends SimpleAstVisitor<void> {
 bool _isDispose(Expression section) =>
     section is MethodInvocation && section.methodName.name == 'dispose';
 
-/// The variable an assignment writes, normalized like [_readElement].
-Element? _written(AssignmentExpression node) {
-  final element = node.writeElement?.baseElement;
-  if (element is PropertyAccessorElement && element.isOriginVariable) {
-    return element.variable.baseElement;
-  }
-  return element ?? _readElement(node.leftHandSide);
-}
+/// The variable or explicit setter that an assignment writes.
+Element? _written(AssignmentExpression node) =>
+    _declared(node.writeElement) ?? _readElement(node.leftHandSide);
 
 /// Records whether a binding variable is disposed or handed to a new owner.
 class _BindingUsage extends RecursiveAstVisitor<void> {

@@ -123,6 +123,21 @@ a field first. The fix cannot tell what a getter of another library does. Nor is
 it offered for a private field that the library reads as a promoted type, as after
 `if (_auth != null)`, because Dart does not promote getters.
 
+The fix is also not offered if the library can use the ViewModel after the
+binding is disposed. The field still has it then, but a getter would throw:
+
+- in the `dispose()` of a ViewModel, in an `addDispose` callback, or after
+  `super.onDispose(arg)`;
+- after `super.dispose()` in a `State`, or after the `dispose()` of a binding;
+- after an `await`, unless the code checks `isDisposed` or `mounted` in between;
+- in a callback that other code can call later, such as that of a `Timer`, a
+  `Future`, or a `Stream`, unless the cleanup cancels it.
+
+Change that code before you write the getter by hand: add the check, read the
+ViewModel into a local variable before the `await`, or move the cleanup to
+`onDispose`, before `super.onDispose(arg)`. The fix cannot tell how another
+library uses a public field.
+
 **Bad**
 
 ```dart
