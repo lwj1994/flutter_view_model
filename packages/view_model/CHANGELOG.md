@@ -1,4 +1,4 @@
-## Unreleased
+## 1.5.0
 
 Behavior changes to check when upgrading:
 

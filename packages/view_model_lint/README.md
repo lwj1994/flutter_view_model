@@ -12,7 +12,7 @@ its existing includes and rules:
 ```yaml
 plugins:
   view_model_lint:
-    version: ^1.4.0
+    version: ^1.5.0
 ```
 
 For local plugin development, replace `version` with
@@ -60,7 +60,7 @@ Disable individual rules through the plugin's `diagnostics` map, for example
 ```yaml
 plugins:
   view_model_lint:
-    version: ^1.4.0
+    version: ^1.5.0
     diagnostics:
       view_model_cached_lookup: true
 ```

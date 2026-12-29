@@ -40,7 +40,7 @@ Add the published plugin to the consuming package's root `analysis_options.yaml`
 ```yaml
 plugins:
   view_model_lint:
-    version: ^1.4.0
+    version: ^1.5.0
 ```
 
 Restart the IDE analysis server and run `dart analyze --fatal-infos

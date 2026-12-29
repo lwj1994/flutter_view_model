@@ -1,4 +1,4 @@
-## Unreleased
+## 1.5.0
 
 Rules that can report more in existing code:
 

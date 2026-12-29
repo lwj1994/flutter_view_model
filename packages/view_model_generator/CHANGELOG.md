@@ -1,5 +1,6 @@
-## Unreleased
+## 1.5.0
 
+- Align the version and exact annotation dependency with `view_model` 1.5.0.
 - Copy the code of an interpolation in a `key` or `tag` template as it is.
   Quoted strings in it, as in `r"user-${params['id']}"`, no longer give a part
   file that cannot be parsed.

@@ -843,7 +843,7 @@ or returns `null`. Enable the rule in `analysis_options.yaml`:
 ```yaml
 plugins:
   view_model_lint:
-    version: ^1.4.0
+    version: ^1.5.0
     diagnostics:
       view_model_cached_lookup: true
 ```
