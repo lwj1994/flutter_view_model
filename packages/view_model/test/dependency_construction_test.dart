@@ -132,6 +132,25 @@ final _atomicParentSpec = ViewModelSpec<_AtomicParentViewModel>(
   key: 'atomic-parent',
 );
 
+class _SourceViewModel extends StateViewModel<int> {
+  _SourceViewModel() : super(state: 0);
+
+  void set(int value) => setState(value);
+}
+
+/// Runs [refresh] for every update.
+class _RefreshingBinding with ViewModelBinding {
+  _RefreshingBinding(this.refresh);
+
+  final void Function() refresh;
+
+  @override
+  void onUpdate() {
+    super.onUpdate();
+    refresh();
+  }
+}
+
 /// Runs a script inside its constructor.
 class _ScriptedViewModel with ViewModel {
   _ScriptedViewModel(void Function(_ScriptedViewModel self) script) {
@@ -143,6 +162,8 @@ class _ScriptedViewModel with ViewModel {
 
   _RollbackChildViewModel get child =>
       viewModelBinding.read(_rollbackChildSpec);
+
+  void cleanUpWith(void Function() block) => addDispose(block);
 }
 
 class _RuntimeCycleAViewModel with ViewModel {
@@ -288,6 +309,56 @@ void main() {
     expect(owners, isNot(contains(page.id)));
   });
 
+  test('a retained parent without owners joins no page that uses it', () {
+    final startup = ViewModelBinding();
+    final page = ViewModelBinding();
+    addTearDown(startup.dispose);
+    addTearDown(page.dispose);
+    final service = startup.read(ViewModelSpec<_LazyParentViewModel>(
+      builder: _LazyParentViewModel.new,
+      key: 'service',
+      aliveForever: true,
+    ));
+    startup.dispose();
+
+    page.read(ViewModelSpec<_OwnedViewModel>(
+      builder: () {
+        // The first use of the service creates its dependency.
+        service.child;
+        return _OwnedViewModel('page', const []);
+      },
+    ));
+
+    expect(service.child.refHandler.externalOwners, isEmpty);
+  });
+
+  test('a constructor can change a ViewModel that its resolver watches', () {
+    final sourceSpec = ViewModelSpec<_SourceViewModel>(
+      builder: _SourceViewModel.new,
+      key: 'source',
+    );
+    late final _RefreshingBinding host;
+    var built = 0;
+    final loaderSpec = ViewModelSpec<_ScriptedViewModel>(
+      builder: () => _ScriptedViewModel((_) {
+        built++;
+        host.read(sourceSpec).set(1);
+      }),
+    );
+    final seen = <int>[];
+    host = _RefreshingBinding(() {
+      host.read(loaderSpec);
+      seen.add(host.read(sourceSpec).state);
+    });
+    addTearDown(host.dispose);
+    host.watch(sourceSpec);
+
+    host.read(loaderSpec);
+
+    expect(built, 1);
+    expect(seen, [1]);
+  });
+
   test('a builder runs in the Zone of its caller', () {
     final binding = ViewModelBinding();
     addTearDown(binding.dispose);
@@ -425,6 +496,32 @@ void main() {
     expect(_RollbackChildViewModel.disposed, 1);
 
     owner.dispose();
+  });
+
+  // Async work that the constructor had started goes on after the failure.
+  test('a ViewModel whose constructor failed counts as disposed', () {
+    final owner = ViewModelBinding();
+    addTearDown(owner.dispose);
+    late final _ScriptedViewModel failed;
+    final cleanups = <String>[];
+    expect(
+      () => owner.read(ViewModelSpec<_ScriptedViewModel>(
+        builder: () => _ScriptedViewModel((self) {
+          failed = self;
+          self.cleanUpWith(() => cleanups.add('early'));
+          throw StateError('constructor failed');
+        }),
+      )),
+      throwsStateError,
+    );
+    expect(cleanups, ['early']);
+    expect(failed.isDisposed, isTrue);
+
+    failed.cleanUpWith(() => cleanups.add('late'));
+    expect(cleanups, ['early', 'late']);
+    // Nothing would release a dependency any more.
+    expect(() => failed.child, throwsA(isA<ViewModelError>()));
+    expect(_RollbackChildViewModel.created, 0);
   });
 
   test('a failed constructor keeps the scope of a ViewModel it used', () {

@@ -365,6 +365,8 @@ void main() {
         ),
       );
 
+      expect(owner.viewModel.hasListeners, isTrue);
+
       // Remove the widget from the tree.
       await tester.pumpWidget(Container());
 

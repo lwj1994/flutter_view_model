@@ -149,9 +149,10 @@ binding 再次解析该 identity 时，订阅会接到新实例上。
 - diamond graph 合法，不会被误判为环。
 
 builder 或 constructor 失败具有原子性：期间暂存的 dependency scope、children、
-listeners、owner paths 与 `addDispose` 注册的资源清理回调都会回滚。`onCreate` 异常继续沿用现有策略：交给
-`ViewModelConfig.onError`，没有配置时交给 `FlutterError.reportError`，已构造的实例
-继续使用。
+listeners 与 owner paths 都会回滚，已经用 `addDispose` 注册的清理回调随之执行。此后
+这个 ViewModel 视为已销毁，对构造函数里启动的异步任务也一样。`onCreate` 异常继续
+沿用现有策略：交给 `ViewModelConfig.onError`，没有配置时交给
+`FlutterError.reportError`，已构造的实例继续使用。
 
 所有权写入统一通过 handle 的 `bindOwner` / `unbindOwner`。解析先验证依赖边，
 登记依赖关系与销毁跟踪，再提交 handle sources 和 ViewModel refs，之后才调用
@@ -172,9 +173,9 @@ listeners、owner paths 与 `addDispose` 注册的资源清理回调都会回滚
   创建新的 handle 与 dependency tree。
 - 在 `onDispose(arg)` 里、`super.onDispose(arg)` 之前，依赖仍然可用。不要在
   `dispose()` 或 `addDispose` 回调中解析依赖，它们在此之后才执行。
-- `ViewModel.reset()` 拒绝一切解析，`onDispose` 里的解析也不例外。`onDispose`
-  在 `super.onDispose(arg)` 之前抛错，会跳过该 ViewModel 剩余的清理，所以要先销毁
-  持有它的 Binding，再 reset。`aliveForever` 实例比 Binding 活得久，要在这两步之间
+- `ViewModel.reset()` 拒绝一切解析，`onDispose` 里的解析也不例外。覆写抛错时，
+  ViewModel 自身的清理照常完成，但会跳过这个覆写剩下的代码，所以要先销毁持有它的
+  Binding，再 reset。`aliveForever` 实例比 Binding 活得久，要在这两步之间
   `recycle`。提前回收的话，还活着的 Owner 可能又把它创建出来。
 - 销毁之后才注册的 `addDispose` 回调会立即执行。
 

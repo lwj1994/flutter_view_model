@@ -23,6 +23,10 @@ class ConstructionTransaction {
   final List<void Function()> _rollbacks = [];
   bool _completed = false;
 
+  /// Whether the builder threw.
+  bool get hasFailed => _hasFailed;
+  bool _hasFailed = false;
+
   void register(void Function() rollback) {
     if (_completed) return;
     _rollbacks.add(rollback);
@@ -37,6 +41,7 @@ class ConstructionTransaction {
   void rollback() {
     if (_completed) return;
     _completed = true;
+    _hasFailed = true;
     for (final callback in _rollbacks.reversed) {
       try {
         callback();

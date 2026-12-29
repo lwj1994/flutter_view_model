@@ -1,18 +1,5 @@
 // @author luwenjie on 2025/3/25 17:24:31
 
-/// Flutter State mixin for ViewModel integration.
-///
-/// This file provides the [ViewModelStateMixin] that integrates ViewModels
-/// with Flutter's widget system. It handles:
-/// - Automatic ViewModel lifecycle management
-/// - Widget rebuilding when ViewModels change
-/// - Proper disposal and cleanup
-/// - Debug information for development tools
-///
-/// The mixin should be used with StatefulWidget's State class to enable
-/// reactive ViewModel integration.
-library;
-
 import 'dart:async';
 import 'package:flutter/widgets.dart';
 

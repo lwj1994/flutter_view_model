@@ -367,10 +367,10 @@ new transactions. Reentrant state transitions are delivered in transition order.
   getter-based resolution can create a new generation and dependency scope.
   `ViewModel.reset()` clears the whole runtime, including retained instances.
 - An error thrown by a listener, hook, or cleanup callback does not stop the
-  others. The exception is an `onDispose` that throws before
-  `super.onDispose(arg)`: the remaining cleanup of that ViewModel is skipped.
-  Errors go to `ViewModelConfig.onError`, or to `FlutterError.reportError` when
-  no handler is set, so crash reporters receive them.
+  others. If an `onDispose` override throws, only the rest of that override is
+  skipped; the ViewModel still cleans up. Errors go to
+  `ViewModelConfig.onError`, or to `FlutterError.reportError` when no handler is
+  set, so crash reporters receive them.
 
 These are lifetime controls. Normal module composition needs only a spec and
 an owning binding.

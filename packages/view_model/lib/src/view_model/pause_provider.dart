@@ -106,7 +106,8 @@ class TickerModePauseProvider with ViewModelBindingPauseProvider {
 /// It is opt-in. The widget mixins already follow [TickerMode], which covers
 /// opaque routes without an observer. This provider also pauses a page that is
 /// still visible under a transparent [PageRoute], and it needs
-/// [ViewModel.routeObserver] in the Navigator's `observers`:
+/// [ViewModel.routeObserver] in the Navigator's `observers`. A dialog or sheet
+/// is no [PageRoute] and pauses nothing.
 ///
 /// ```dart
 /// final _routePause = PageRoutePauseProvider();
@@ -133,6 +134,7 @@ class TickerModePauseProvider with ViewModelBindingPauseProvider {
 class PageRoutePauseProvider with ViewModelBindingPauseProvider, RouteAware {
   final List<PageRoute> _subscribedRoutes = [];
   final RouteObserver<PageRoute> _observer = ViewModel.routeObserver;
+  bool _isCovered = false;
 
   /// Creates a [PageRoutePauseProvider] with the given binder name.
   PageRoutePauseProvider();
@@ -143,25 +145,27 @@ class PageRoutePauseProvider with ViewModelBindingPauseProvider, RouteAware {
   /// to each route,
   /// preventing duplicate subscriptions.
   ///
-  /// Call it from `didChangeDependencies`, as the class documentation shows.
-  /// The observer does not report a route that is removed instead of popped, so
-  /// a host that calls this only once stays paused then.
+  /// Call it from `didChangeDependencies`, as the class documentation shows, to
+  /// follow a host that moves to another route.
   void subscribe(PageRoute route) {
-    if (!_subscribedRoutes.contains(route)) {
-      unsubscribe(_observer);
-      _subscribedRoutes.add(route);
-      _observer.subscribe(this, route);
-    }
-    // The host may come from a route that was covered. The observer is also not
-    // told when the route above is removed instead of popped, but once a frame
-    // showed that route, the removal changes the dependencies of the host.
-    if (route.isCurrent) resume();
+    if (_subscribedRoutes.contains(route)) return;
+    unsubscribe(_observer);
+    _subscribedRoutes.add(route);
+    _observer.subscribe(this, route);
+  }
+
+  /// Follows whether a [PageRoute] is above the subscribed one.
+  @internal
+  void setCovered(bool isCovered) {
+    if (isCovered == _isCovered) return;
+    isCovered ? didPushNext() : didPopNext();
   }
 
   /// Unsubscribes the provider from all routes.
+  ///
+  /// It subscribes only to [ViewModel.routeObserver], whatever [observer] is.
   void unsubscribe(RouteObserver<PageRoute> observer) {
-    if (_subscribedRoutes.isEmpty) return;
-    observer.unsubscribe(this);
+    _observer.unsubscribe(this);
     _subscribedRoutes.clear();
   }
 
@@ -180,6 +184,7 @@ class PageRoutePauseProvider with ViewModelBindingPauseProvider, RouteAware {
   void didPop() {
     // The current route has been popped off the navigator.
     // It is no longer visible, so it should be considered paused.
+    _isCovered = true;
     pause();
   }
 
@@ -187,18 +192,15 @@ class PageRoutePauseProvider with ViewModelBindingPauseProvider, RouteAware {
   void didPushNext() {
     // A new route has been pushed on top of the current one.
     // The current route is now obscured and should be paused.
+    _isCovered = true;
     pause();
-    // Removed again before a frame, the new route leaves the dependencies of
-    // the host as they are, so nothing else would resume it.
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_subscribedRoutes.any((route) => route.isCurrent)) resume();
-    });
   }
 
   @override
   void didPopNext() {
     // The route that was on top has been popped.
     // The current route is now visible again and should be resumed.
+    _isCovered = false;
     resume();
   }
 }

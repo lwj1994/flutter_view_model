@@ -95,6 +95,10 @@ abstract class StateViewModel<S> with ViewModel {}
 class StateViewModelValueWatcher<S> {
   StateViewModelValueWatcher({required StateViewModel<S> viewModel});
 }
+class StateViewModelSelector<S, R> {
+  StateViewModelSelector({required StateViewModel<S> viewModel,
+    required R Function(S) selector});
+}
 class ViewModelBuilder<T extends ViewModel> {
   ViewModelBuilder(ViewModelFactory<T> provider, {Object? key});
 }
@@ -105,6 +109,9 @@ class ViewModelSpec<T extends ViewModel> extends ViewModelFactory<T> {
   @override
   T build() => throw UnimplementedError();
   void setProxy(ViewModelSpec<T> spec) {}
+  void Function() overrideWith(ViewModelSpec<T> spec) => () {};
+  Future<R> runWithOverride<R>(ViewModelSpec<T> spec, Future<R> Function() body) =>
+      body();
   static ViewModelSpecWithArg<T, A> arg<T extends ViewModel, A>({
     required T Function(A) builder, Object? Function(A)? key,
     bool Function(A)? aliveForever}) =>
@@ -136,6 +143,19 @@ class ViewModelSpecWithArg<T extends ViewModel, A> {
     }
     content += source;
     await assertDiagnostics(content, diagnostics);
+  }
+
+  /// Expects compile errors in [source], and nothing from a rule. The analyzer
+  /// also runs while code is being written.
+  Future<void> checkErrorsOnly(String source) async {
+    newFile(
+      testFile.path,
+      "import 'package:view_model/view_model.dart';\n$source",
+    );
+    final diagnostics = (await resolveFile(testFile.path)).diagnostics;
+    expect(diagnostics.map((it) => it.diagnosticCode.severity).toSet(), {
+      DiagnosticSeverity.ERROR,
+    });
   }
 
   /// Applies fix number [fix] of [kind] to the diagnostic marked in [source]
@@ -249,6 +269,41 @@ class Host {
 }
 ''');
 
+  Future<void> test_values_that_contain_a_resolution() => check('''
+class Child with ViewModel { void load() {} }
+final spec = ViewModelSpec(builder: Child.new);
+final other = ViewModelSpec(builder: Child.new, key: 'other');
+class Host with ViewModel {
+  Host(this.flag, this.fallback);
+  final bool flag;
+  final Child Function() fallback;
+  late final cascade = [[viewModelBinding.read(spec)]]..load();
+  late final either =
+      flag ? [[viewModelBinding.read(spec)]] : [[viewModelBinding.read(other)]];
+  late final chosen = switch (flag) {
+    true => [[viewModelBinding.read(spec)]],
+    false => fallback(),
+  };
+  late final found =
+      [[viewModelBinding.maybeWatchCached<Child>()]] ?? [[viewModelBinding.read(spec)]];
+  late final cast = [[viewModelBinding.read(spec)]] as Object;
+  Child? assigned;
+  void init() {
+    assigned = [[viewModelBinding.read(spec)]]..load();
+    final local = viewModelBinding.read(spec)..load();
+    local.load();
+  }
+  late final isMissing = viewModelBinding.maybeWatchCached<Child>() == null;
+  late final kind =
+      viewModelBinding.maybeWatchCached<Child>() == null ? flag : !flag;
+  late final hash = viewModelBinding.maybeWatchCached<Child>()?.hashCode ?? 0;
+  late final list = [1]..add(viewModelBinding.read(spec).hashCode);
+  late final binding = ViewModelBinding()..read(spec);
+  late final name = switch (viewModelBinding.read(spec)) { _ => 'child' };
+  Child get child => viewModelBinding.read(spec)..load();
+}
+''');
+
   Future<void> test_block_getter_local_declarations() => check('''
 class Child with ViewModel {}
 final spec = ViewModelSpec(builder: Child.new);
@@ -305,6 +360,47 @@ class Page with ViewModelStateMixin {
   late final d = viewModelBinding.readCachesByTag<Child>('d');
 }
 ''');
+
+  Future<void> test_type_parameters_of_a_base_class() => check('''
+abstract class Page<VM extends ViewModel, Sub extends VM, T>
+    with ViewModelStateMixin {
+  ViewModelSpec<VM> get spec;
+  ViewModelSpec<Sub> get subSpec;
+  T convert(ViewModel viewModel);
+  late final VM first = [[viewModelBinding.watch(spec)]];
+  late final Sub second = [[viewModelBinding.read(subSpec)]];
+  VM? third;
+  void init() { third = [[viewModelBinding.maybeWatchCached<VM>()]]; }
+  VM get current => viewModelBinding.watch(spec);
+  late final T data = convert(viewModelBinding.read(spec));
+}
+''');
+
+  Future<void> test_type_parameters_whose_bounds_form_a_cycle() =>
+      checkErrorsOnly('''
+class Page<V extends V> with ViewModelStateMixin {
+  late final V viewModel = viewModelBinding.readCached<V>();
+}
+class Pair<A extends B, B extends A> with ViewModelStateMixin {
+  A get first => viewModelBinding.readCached<A>();
+}
+''');
+
+  Future<void> test_fix_writes_a_type_parameter() => checkFix(
+    ViewModelRuleKind.cachedInstance,
+    '''
+abstract class Page<VM extends ViewModel> with ViewModelStateMixin {
+  ViewModelSpec<VM> get spec;
+  late final vm = [[viewModelBinding.watch(spec)]];
+}
+''',
+    '''
+abstract class Page<VM extends ViewModel> with ViewModelStateMixin {
+  ViewModelSpec<VM> get spec;
+  VM get vm => viewModelBinding.watch(spec);
+}
+''',
+  );
 
   Future<void> test_fix_field_becomes_getter() => checkFix(
     ViewModelRuleKind.cachedInstance,
@@ -477,6 +573,206 @@ class Page with ViewModelStateMixin {
 ''', null);
   }
 
+  // A getter of type `Box<Object?>` would resolve another instance.
+  Future<void> test_fix_writes_the_type_parameter_of_a_mixin() => checkFix(
+    ViewModelRuleKind.cachedInstance,
+    '''
+class Box<T> with ViewModel {}
+mixin Boxed<T> on ViewModelStateMixin {
+  ViewModelFactory<Box<T>> get spec;
+  late final box = [[viewModelBinding.read(spec)]];
+}
+''',
+    '''
+class Box<T> with ViewModel {}
+mixin Boxed<T> on ViewModelStateMixin {
+  ViewModelFactory<Box<T>> get spec;
+  Box<T> get box => viewModelBinding.read(spec);
+}
+''',
+  );
+
+  Future<void> test_fix_skips_a_type_that_the_class_hides() async {
+    await check('''
+class Child with ViewModel {}
+final spec = ViewModelSpec(builder: Child.new);
+class Hidden<Child> with ViewModelStateMixin {
+  late final field = [[viewModelBinding.read(spec)]];
+}
+class Visible<T> with ViewModelStateMixin {
+  late final field = [[viewModelBinding.read(spec)]];
+}
+''');
+    final fixed = await applyFixes(ViewModelRuleKind.cachedInstance, result);
+    expect(fixed, [isNull, contains('  Child get field => ')]);
+    await checkCompiles(fixed.last!);
+  }
+
+  // Dart promotes a private final field, but no getter, and no field that
+  // shares its name with one.
+  Future<void> test_fix_skips_a_field_that_is_read_as_a_promoted_type() async {
+    await check('''
+class Child with ViewModel { int get id => 1; }
+class Special extends Child { void use() {} }
+final spec = ViewModelSpec(builder: Child.new);
+final binding = ViewModelBinding();
+class Host {
+  final Child? _found = [[binding.maybeWatchCached<Child>()]];
+  final _typed = [[binding.read(spec)]];
+  final Child _shared = [[binding.read(spec)]];
+  int get id => _found != null ? _found.id : _shared.id;
+}
+void use(Host host) {
+  if (host._typed is Special) host._typed.use();
+}
+class Token {
+  Token(this._shared);
+  final String? _shared;
+  int get length => _shared == null ? 0 : _shared.length;
+}
+''');
+    final fixed = await applyFixes(ViewModelRuleKind.cachedInstance, result);
+    expect(fixed, [isNull, isNull, isNull]);
+  }
+
+  Future<void> test_fix_converts_a_private_field_that_is_not_promoted() async {
+    await check('''
+class Child with ViewModel { int get id => 1; }
+final spec = ViewModelSpec(builder: Child.new);
+final binding = ViewModelBinding();
+class Host {
+  final _plain = [[binding.read(spec)]];
+  final Child? _nullable = [[binding.maybeWatchCached<Child>()]];
+  static final Child? _shared = [[binding.maybeWatchCached<Child>()]];
+  int get id => _plain.id + (_nullable?.id ?? _nullable!.id) + _shared!.id;
+}
+class Token {
+  Token(this._shared);
+  final String? _shared;
+  int get length => _shared == null ? 0 : _shared.length;
+}
+''');
+    final fixed = await applyFixes(ViewModelRuleKind.cachedInstance, result);
+    expect(fixed, [
+      contains('  Child get _plain => '),
+      contains('  Child? get _nullable => '),
+      contains('  static Child? get _shared => '),
+    ]);
+    for (final content in fixed) {
+      await checkCompiles(content!);
+    }
+  }
+
+  Future<void> test_fix_skips_a_parameter_of_a_primary_constructor() async {
+    await check('''
+class Child with ViewModel {}
+final spec = ViewModelSpec(builder: Child.new);
+class Plain(ViewModelBinding binding) {
+  final child = [[binding.read(spec)]];
+}
+class Narrowed(ViewModelBinding this.binding) {
+  final ViewModelBinding? binding;
+  final child = [[binding.read(spec)]];
+}
+class InBuilder(final ViewModelBinding binding, String id) {
+  final child = [[binding.read(ViewModelSpec(
+    builder: () { print(id); return Child(); }))]];
+}
+''');
+    final fixed = await applyFixes(ViewModelRuleKind.cachedInstance, result);
+    expect(fixed, [isNull, isNull, isNull]);
+  }
+
+  Future<void> test_fix_reads_the_field_of_a_primary_constructor() async {
+    await check('''
+class Child with ViewModel {}
+final spec = ViewModelSpec(builder: Child.new);
+class Declaring(final ViewModelBinding binding) {
+  final child = [[binding.read(spec)]];
+}
+class Initializing(this.binding) {
+  final ViewModelBinding binding;
+  final child = [[binding.read(spec)]];
+}
+class InBuilder(final ViewModelBinding binding) {
+  final child = [[binding.read(ViewModelSpec(builder: () {
+    try { return Child(); } catch (error) { print(error); rethrow; }
+  }))]];
+}
+''');
+    final fixed = await applyFixes(ViewModelRuleKind.cachedInstance, result);
+    expect(fixed, everyElement(contains('  Child get child => binding.read(')));
+    for (final content in fixed) {
+      await checkCompiles(content!);
+    }
+  }
+
+  // Such as before build_runner has written the part file with the spec.
+  Future<void> test_fix_skips_the_type_of_an_unresolved_spec() async {
+    newFile(testFile.path, '''
+import 'package:view_model/view_model.dart';
+class Child with ViewModel {}
+class Box<T> with ViewModel {}
+class Page with ViewModelStateMixin {
+  late final a = viewModelBinding.read(childSpec);
+  late final b = viewModelBinding.read(ViewModelSpec(builder: Missing.new));
+  late final Child c = viewModelBinding.read(childSpec);
+  late final d = viewModelBinding.read<Child>(childSpec);
+  late final e = viewModelBinding.read<Box<Missing>>(boxSpec);
+}
+''');
+    expect(
+      await applyFixes(
+        ViewModelRuleKind.cachedInstance,
+        await resolveFile(testFile.path),
+      ),
+      [
+        isNull,
+        isNull,
+        contains('  Child get c => viewModelBinding.read(childSpec);'),
+        contains('  Child get d => viewModelBinding.read<Child>(childSpec);'),
+        isNull,
+      ],
+    );
+  }
+
+  Future<void> test_fix_keeps_the_comments_around_the_call() => checkFix(
+    ViewModelRuleKind.cachedInstance,
+    '''
+class Child with ViewModel {}
+final spec = ViewModelSpec(builder: Child.new);
+class Host with ViewModel {
+  late final child =
+      // Lives as long as the page.
+      [[viewModelBinding.read(spec)]]; // shared
+}
+''',
+    '''
+class Child with ViewModel {}
+final spec = ViewModelSpec(builder: Child.new);
+class Host with ViewModel {
+  Child get child =>
+      // Lives as long as the page.
+      viewModelBinding.read(spec); // shared
+}
+''',
+  );
+
+  // A getter would also repeat what follows the call.
+  Future<void> test_fix_skips_a_value_that_contains_the_call() async {
+    await check('''
+class Child with ViewModel { void load() {} }
+final spec = ViewModelSpec(builder: Child.new);
+class Host with ViewModel {
+  late final cascade = [[viewModelBinding.read(spec)]]..load();
+  late final found =
+      [[viewModelBinding.maybeWatchCached<Child>()]] ?? [[viewModelBinding.read(spec)]];
+}
+''');
+    final fixed = await applyFixes(ViewModelRuleKind.cachedInstance, result);
+    expect(fixed, [isNull, isNull, isNull]);
+  }
+
   Future<void> test_same_method_name_is_not_framework() => check('''
 class Child with ViewModel {}
 class Other { Child read() => Child(); }
@@ -583,6 +879,29 @@ final authSpec = ViewModelSpec(
 ''',
   );
 
+  Future<void> test_fix_keeps_the_comments_of_an_argument() => checkFix(
+    ViewModelRuleKind.aliveForeverKey,
+    '''
+class Child with ViewModel {}
+final authSpec = [[ViewModelSpec(
+  builder: Child.new, // The default one.
+  // Lives as long as the app.
+  // Its state is small.
+  aliveForever: true,
+)]];
+''',
+    '''
+class Child with ViewModel {}
+final authSpec = ViewModelSpec(
+  builder: Child.new, // The default one.
+  key: 'auth',
+  // Lives as long as the app.
+  // Its state is small.
+  aliveForever: true,
+);
+''',
+  );
+
   // With an equal key, both specs would find the instance of the first one.
   Future<void> test_fix_adds_a_key_that_no_spec_of_the_type_has() async {
     newFile('$testPackageLibPath/part.dart', '''
@@ -629,6 +948,20 @@ class Specs {
       "'cached'",
     ]);
   }
+
+  Future<void> test_fix_escapes_a_dollar_sign() => checkFix(
+    ViewModelRuleKind.aliveForeverKey,
+    r'''
+class Child with ViewModel {}
+final other = ViewModelSpec(builder: Child.new, key: r'$child');
+final $childSpec = [[ViewModelSpec(builder: Child.new, aliveForever: true)]];
+''',
+    r'''
+class Child with ViewModel {}
+final other = ViewModelSpec(builder: Child.new, key: r'$child');
+final $childSpec = ViewModelSpec(builder: Child.new, key: '\$child2', aliveForever: true);
+''',
+  );
 
   // One key for every `id` would share the instance of the first one.
   Future<void> test_fix_skips_a_spec_that_uses_its_scope() =>
@@ -695,6 +1028,46 @@ class Factory extends ViewModelFactory<Child> {
   Child build() => Child();
 }
 final data = Object();
+''');
+
+  Future<void> test_chosen_builders_and_other_spec_classes() => check('''
+class Child with ViewModel {}
+class Fake extends Child {}
+const demo = bool.fromEnvironment('demo');
+final a = ViewModelSpec<Child>(builder: demo ? () => Fake() : (() => Child()));
+final b = ViewModelSpec<Child>(builder: switch (demo) {
+  true => () => Fake(),
+  false => () { return Child(); },
+});
+class ChildSpec extends ViewModelSpec<Child> {
+  ChildSpec() : super(builder: () => Child());
+  ChildSpec.of({required super.builder});
+}
+final c = ChildSpec.of(builder: () => Child());
+ViewModelSpec<Child> create({required Child Function() builder}) =>
+    ViewModelSpec(builder: builder);
+final d = create(builder: () => Child());
+mixin ChildFactory implements ViewModelFactory<Child> {
+  @override
+  Child build() => Child();
+}
+enum Flavor implements ViewModelFactory<Child> {
+  prod;
+  @override
+  Child build() => Child();
+}
+''');
+
+  Future<void> test_builders_of_other_classes() => check('''
+class Child with ViewModel {}
+class Widget { Widget({required Child Function() builder}); }
+class Page extends Widget {
+  Page() : super(builder: () => [[Child()]]);
+}
+final page = Widget(builder: () => [[Child()]]);
+mixin Plain { Child build() => [[Child()]]; }
+enum Flavor { prod; Child build() => [[Child()]]; }
+final chosen = 1 > 2 ? [[Child()]] : null;
 ''');
 
   Future<void> test_inherited_view_model() => check('''
@@ -810,6 +1183,48 @@ class Parent with ViewModel {
 }
 ''');
 
+  // The callback that `listen` returns can remove the old listener first.
+  Future<void> test_listeners_whose_callback_is_kept() => check('''
+class Child with ViewModel {}
+final spec = ViewModelSpec(builder: Child.new);
+class Page with ViewModelStateMixin {
+  void Function()? cancel;
+  final cancels = <void Function()>[];
+  void didUpdateWidget(Object old) {
+    final child = viewModelBinding.read(spec);
+    cancel?.call();
+    cancel = child.listen(onChanged: () {});
+    cancels.add(child.listen(onChanged: () {}));
+    cancels.addAll([child.listen(onChanged: () {})]);
+    final local = (child.listen(onChanged: () {}));
+    cancels.add(local);
+  }
+  void didChangeDependencies() {
+    cancel ??= viewModelBinding.read(spec).listen(onChanged: () {});
+  }
+}
+''');
+
+  Future<void> test_listeners_whose_callback_is_dropped() => check('''
+class Child with ViewModel {}
+final spec = ViewModelSpec(builder: Child.new);
+class Page with ViewModelStateMixin {
+  void didUpdateWidget(Object old) {
+    final child = viewModelBinding.read(spec);
+    if (old == this) [[child.listen(onChanged: () {})]];
+    old == this ? [[child.listen(onChanged: () {})]] : null;
+    child[[..listen(onChanged: () {})]];
+  }
+  void didChangeDependencies() =>
+      [[viewModelBinding.read(spec).listen(onChanged: () {})]];
+  void Function() get cancel =>
+      [[viewModelBinding.read(spec).listen(onChanged: () {})]];
+  void Function() get stop {
+    return [[viewModelBinding.read(spec).listen(onChanged: () {})]];
+  }
+}
+''');
+
   Future<void> test_initialization_callbacks_and_other_hosts() => check('''
 class Child with ViewModel {}
 final spec = ViewModelSpec(builder: Child.new);
@@ -869,6 +1284,17 @@ class Base {
 class Derived extends Base {
   Derived(super.child);
 }
+''');
+
+  Future<void> test_primary_constructors() => check('''
+class Child with ViewModel {}
+class Page([[final Child child]], {[[required final Child? other]]});
+class Service([[Child child]], final int count);
+class Base([[final Child child]]);
+class Derived(super.child) extends Base;
+class Plain(final String id, final ViewModelSpec<Child> spec);
+class Holder<T extends ViewModel>(final T value);
+extension type Wrapper(Child child) {}
 ''');
 
   Future<void> test_specs_data_methods_and_type_parameters() => check('''
@@ -935,12 +1361,246 @@ class Page with ViewModelStateMixin {
   List<Item> all(List<String> ids) =>
       [for (final id in ids) viewModelBinding.watch(keyed(id))];
 }
+class Badge with ViewModelStateMixin {
+  Object build(Object context) => viewModelBinding.watch(unkeyed('\$context'));
+}
 class Other with ViewModelStateMixin {
   Item get item => viewModelBinding.watch(unkeyed('b'));
 }
 Item resolve(ViewModelBinding binding, ViewModelSpecWithArg<Item, String> spec,
     String id) => binding.read(spec(id));
 ''');
+
+  Future<void> test_loops_that_take_their_element_apart() => check('''
+class Item with ViewModel { Item(String id); }
+final itemSpec = ViewModelSpec.arg<Item, String>(builder: Item.new);
+class Records with ViewModelStateMixin {
+  Object build(Object context) => [
+    for (final (index, id) in [(0, 'a')])
+      [[viewModelBinding.watch(itemSpec('\$index\$id'))]],
+  ];
+}
+class Entries with ViewModelStateMixin {
+  final items = <String, String>{};
+  Object build(Object context) => [
+    for (final MapEntry(:key) in items.entries)
+      [[viewModelBinding.watch(itemSpec(key))]],
+  ];
+}
+class Counted with ViewModelStateMixin {
+  Object build(Object context) => [
+    for (var (i, id) = (0, 'a'); i < 2; i++)
+      [[viewModelBinding.watch(itemSpec(id))]],
+  ];
+}
+class Once with ViewModelStateMixin {
+  Object build(Object context) {
+    final (first, _) = ('a', 1);
+    return viewModelBinding.watch(itemSpec(first));
+  }
+}
+''');
+
+  Future<void> test_runs_with_a_binding_of_their_own() => check('''
+class Item with ViewModel { Item(String id); }
+final itemSpec = ViewModelSpec.arg<Item, String>(builder: Item.new);
+void setUp(void Function() callback) {}
+void test(void Function() callback) {}
+void main() {
+  late ViewModelBinding binding;
+  setUp(() => binding = ViewModelBinding());
+  test(() { binding.read(itemSpec('a')); });
+  test(() { binding.read(itemSpec('b')); });
+  test(() {
+    final id = 'c';
+    binding.read(itemSpec(id));
+  });
+  for (final id in ['a', 'b']) {
+    test(() { binding.read(itemSpec(id)); });
+    final own = ViewModelBinding();
+    own.read(itemSpec(id));
+  }
+  var replaced = ViewModelBinding();
+  for (final id in ['a', 'b']) {
+    replaced.read(itemSpec(id));
+    replaced = ViewModelBinding();
+  }
+}
+void load(String id) {
+  final binding = ViewModelBinding();
+  binding.read(itemSpec(id));
+}
+void loadWith(ViewModelBinding binding, String id) =>
+    binding.read(itemSpec(id));
+class Host {
+  late ViewModelBinding binding;
+  void open(String id) {
+    binding = ViewModelBinding();
+    binding.read(itemSpec(id));
+  }
+}
+''');
+
+  Future<void> test_runs_that_share_a_binding() => check('''
+class Item with ViewModel { Item(String id); }
+final itemSpec = ViewModelSpec.arg<Item, String>(builder: Item.new);
+void setUp(void Function() callback) {}
+void test(void Function() callback) {}
+void main() {
+  late ViewModelBinding binding;
+  setUp(() => binding = ViewModelBinding());
+  test(() {
+    binding.read(itemSpec('a'));
+    [[binding.read(itemSpec('b'))]];
+    for (final id in ['a', 'b']) {
+      [[binding.read(itemSpec(id))]];
+    }
+    ['a', 'b'].map((id) => [[binding.read(itemSpec(id))]]);
+  });
+  final shared = ViewModelBinding();
+  test(() { shared.read(itemSpec('a')); });
+  test(() { [[shared.read(itemSpec('b'))]]; });
+  test(() {
+    final id = 'c';
+    [[shared.read(itemSpec(id))]];
+  });
+  ViewModelBinding? lazy;
+  for (final id in ['a', 'b']) {
+    lazy ??= ViewModelBinding();
+    [[lazy.read(itemSpec(id))]];
+  }
+}
+void loadTwo(ViewModelBinding binding) {
+  binding.read(itemSpec('a'));
+  [[binding.read(itemSpec('b'))]];
+}
+class Host {
+  late ViewModelBinding binding;
+  void init() { binding = ViewModelBinding(); }
+  Item get a => binding.read(itemSpec('a'));
+  Item get b => [[binding.read(itemSpec('b'))]];
+  Item item(String id) => [[binding.read(itemSpec(id))]];
+}
+''');
+
+  Future<void> test_bindings_that_are_replaced() => check('''
+class Item with ViewModel { Item(String id); }
+final itemSpec = ViewModelSpec.arg<Item, String>(builder: Item.new);
+void setUp(void Function() callback) {}
+void test(void Function() callback) {}
+(ViewModelBinding, int) createWithId() => (ViewModelBinding(), 1);
+void main() {
+  late ViewModelBinding binding;
+  void create() { binding = ViewModelBinding(); }
+  void restart() { binding.dispose(); create(); }
+  setUp(create);
+  test(() {
+    binding.read(itemSpec('a'));
+    binding.dispose();
+    binding = ViewModelBinding();
+    binding.read(itemSpec('b'));
+    [[binding.read(itemSpec('c'))]];
+    restart();
+    binding.read(itemSpec('d'));
+    [[binding.read(itemSpec('e'))]];
+  });
+  test(() {
+    for (final id in ['a', 'b']) {
+      restart();
+      binding.read(itemSpec(id));
+    }
+  });
+  late ViewModelBinding destructured;
+  setUp(() { (destructured, _) = createWithId(); });
+  test(() { destructured.read(itemSpec('a')); });
+  test(() { destructured.read(itemSpec('b')); });
+}
+class Host {
+  late ViewModelBinding binding;
+  void init() { binding = ViewModelBinding(); }
+  void run() {
+    init();
+    binding.read(itemSpec('a'));
+    init();
+    binding.read(itemSpec('b'));
+  }
+  void open(String id) {
+    init();
+    binding.read(itemSpec(id));
+  }
+  Item get last => binding.read(itemSpec('b'));
+  Item get other => [[binding.read(itemSpec('a'))]];
+}
+class Opened {
+  late ViewModelBinding binding;
+  void open() {
+    binding = ViewModelBinding();
+    binding.read(itemSpec('a'));
+  }
+  Item get later => [[binding.read(itemSpec('b'))]];
+}
+class Restarted {
+  var binding = ViewModelBinding();
+  void restart() {
+    binding.read(itemSpec('a'));
+    binding = ViewModelBinding();
+  }
+  Item get first => binding.read(itemSpec('a'));
+  void open() {
+    binding = ViewModelBinding();
+    [[binding.read(itemSpec('b'))]];
+  }
+}
+''');
+
+  Future<void> test_bindings_that_are_assigned_once() => check('''
+class Item with ViewModel { Item(String id); }
+final itemSpec = ViewModelSpec.arg<Item, String>(builder: Item.new);
+void test(void Function() callback) {}
+late final ViewModelBinding app;
+Item first() => app.read(itemSpec('a'));
+Item second() => [[app.read(itemSpec('b'))]];
+void main() {
+  app = ViewModelBinding();
+  late final ViewModelBinding shared;
+  shared = ViewModelBinding();
+  test(() { shared.read(itemSpec('a')); });
+  test(() { [[shared.read(itemSpec('b'))]]; });
+}
+void testWith(ViewModelBinding binding) {
+  test(() { binding.read(itemSpec('a')); });
+  test(() { [[binding.read(itemSpec('b'))]]; });
+}
+''');
+
+  Future<void> test_bindings_of_other_classes_and_libraries() async {
+    newFile('$testPackageLibPath/bindings.dart', '''
+import 'package:view_model/view_model.dart';
+late ViewModelBinding current;
+final app = ViewModelBinding();
+void init() { current = ViewModelBinding(); }
+class Base { final ViewModelBinding binding = ViewModelBinding(); }
+''');
+    await check('''
+import 'bindings.dart';
+void load(String id) { [[app.read(itemSpec(id))]]; }
+class Item with ViewModel { Item(String id); }
+final itemSpec = ViewModelSpec.arg<Item, String>(builder: Item.new);
+class First extends Base { Item get item => binding.read(itemSpec('a')); }
+class Second extends Base {
+  Item get item => binding.read(itemSpec('b'));
+  Item get other => [[binding.read(itemSpec('c'))]];
+}
+Item first() => current.read(itemSpec('a'));
+Item second() => current.read(itemSpec('b'));
+void both() {
+  current.read(itemSpec('a'));
+  [[current.read(itemSpec('b'))]];
+}
+Item third() => [[app.read(itemSpec('a'))]];
+Item fourth() => [[app.read(itemSpec('b'))]];
+''');
+  }
 
   Future<void> test_imported_specs() async {
     newFile('$testPackageLibPath/specs.dart', '''
@@ -1037,6 +1697,8 @@ class Page with ViewModelStateMixin {
       StateViewModelValueWatcher(viewModel: [[watchViewModel(factory: spec)]]),
       StateViewModelValueWatcher(viewModel: reader),
       StateViewModelValueWatcher(viewModel: viewModelBinding.read(spec)),
+      StateViewModelSelector(viewModel: [[watched]], selector: (it) => it),
+      StateViewModelSelector(viewModel: reader, selector: (it) => it),
     ];
   }
 }
@@ -1060,6 +1722,9 @@ void main() {
   [[ViewModelBinding()]].read(spec);
   [[ViewModelBinding()]].onUpdate;
   [[ViewModelBinding()]];
+  late ViewModelBinding shared;
+  void setUp() { shared = [[ViewModelBinding()]]; }
+  void test() { shared.read(spec); }
 }
 ''');
 
@@ -1089,6 +1754,113 @@ void main() {
   keep(ViewModelBinding());
 }
 ''');
+
+  Future<void> test_bindings_that_a_wrapped_reference_disposes() => check('''
+class Owner extends ViewModelBinding {}
+class Asserted {
+  ViewModelBinding? _binding;
+  void start() { _binding = ViewModelBinding(); }
+  void dispose() { if (_binding != null) _binding!.dispose(); }
+}
+class Matched {
+  ViewModelBinding? _binding;
+  void start() { _binding = ViewModelBinding(); }
+  void dispose() { if (_binding case final binding?) binding.dispose(); }
+}
+class Cascaded {
+  final binding = ViewModelBinding();
+  void dispose() { (binding)..onUpdate()..dispose(); }
+}
+class Cast {
+  final Object binding = ViewModelBinding();
+  void dispose() => (binding as ViewModelBinding).dispose();
+}
+class Chosen {
+  Chosen(this.parent);
+  final ViewModelBinding? parent;
+  final binding = ViewModelBinding();
+  void dispose() => (parent ?? binding).dispose();
+}
+class Host {
+  final binding = ViewModelBinding();
+}
+void close(Host host) {
+  if (host case Host(:final binding)) binding.dispose();
+}
+''');
+
+  Future<void> test_bindings_that_a_new_owner_gets() => check('''
+class Scopes {
+  final _scopes = <String, ViewModelBinding>{};
+  final _sinks = <void Function(ViewModelBinding)>[];
+  ViewModelBinding? _current;
+  set current(ViewModelBinding value) => _current = value;
+  void open(String id) {
+    _scopes[id] = ViewModelBinding();
+    current = ViewModelBinding();
+  }
+}
+(ViewModelBinding, int) record() {
+  final binding = ViewModelBinding();
+  return (binding, 1);
+}
+ViewModelBinding either(ViewModelBinding? parent, bool own) {
+  final binding = ViewModelBinding();
+  return own ? binding : parent!;
+}
+ViewModelBinding cascade() {
+  final binding = ViewModelBinding();
+  return binding..onUpdate();
+}
+Iterable<ViewModelBinding> generate() sync* {
+  final binding = ViewModelBinding();
+  yield binding;
+}
+List<ViewModelBinding?> collect(bool flag) {
+  final a = ViewModelBinding();
+  final b = ViewModelBinding();
+  final ViewModelBinding? c = ViewModelBinding();
+  return [if (flag) a, for (var i = 0; i < 1; i++) b, ?c];
+}
+void Function() match(Object? key) {
+  final binding = ViewModelBinding();
+  switch (binding) { case final it: return it.dispose; }
+}
+''');
+
+  Future<void> test_uses_that_dispose_nothing() => check('''
+class Child with ViewModel {}
+final spec = ViewModelSpec(builder: Child.new);
+class Host {
+  /// Resolves through [binding].
+  Host() : binding = ViewModelBinding();
+  ViewModelBinding? binding;
+  void start() { binding = [[ViewModelBinding()]]; }
+  void use(bool flag, ViewModelBinding other) {
+    if (binding == null || binding is! ViewModelBinding) return;
+    binding!.read(spec);
+    binding?..onUpdate()..read(spec);
+    (flag ? binding! : other).read(spec);
+    print('\$binding \${binding.hashCode}');
+    binding = null;
+    binding ??= other;
+  }
+}
+''');
+
+  Future<void> test_field_of_another_library() async {
+    newFile('$testPackageLibPath/page.dart', '''
+import 'package:view_model/view_model.dart';
+class Page {
+  ViewModelBinding? binding;
+  void dispose() => binding?.dispose();
+}
+''');
+    await check('''
+import 'page.dart';
+void open(Page page) { page.binding = ViewModelBinding(); }
+''');
+  }
 
   Future<void> test_app_lifetime_bindings() => check('''
 class Child with ViewModel {}
@@ -1158,13 +1930,13 @@ class Page with ViewModelStateMixin {
     const source = '''
 class Child with ViewModel {}
 class Page with ViewModelStateMixin {
-  final field = [[ViewModelSpec(builder: Child.new)]];
+  final _field = [[ViewModelSpec(builder: Child.new)]];
 }
 ''';
     await checkFix(ViewModelRuleKind.temporarySpec, source, '''
 class Child with ViewModel {}
 class Page with ViewModelStateMixin {
-  static final field = ViewModelSpec(builder: Child.new);
+  static final _field = ViewModelSpec(builder: Child.new);
 }
 ''');
   }
@@ -1173,7 +1945,7 @@ class Page with ViewModelStateMixin {
     const source = '''
 class Child with ViewModel {}
 class Page with ViewModelStateMixin {
-  final field = [[ViewModelSpec(builder: Child.new)]];
+  final _field = [[ViewModelSpec(builder: Child.new)]];
 }
 ''';
     await checkFix(ViewModelRuleKind.temporarySpec, source, null, fix: 1);
@@ -1184,7 +1956,7 @@ class Page with ViewModelStateMixin {
 class Child with ViewModel {}
 class Page with ViewModelStateMixin {
   Child create() => Child();
-  late final field = [[ViewModelSpec(builder: create)]];
+  late final _field = [[ViewModelSpec(builder: create)]];
 }
 ''', null);
   }
@@ -1198,116 +1970,120 @@ class Page with ViewModelStateMixin {
   $field;
   Page(this.id);
   static Child create() => Child();
-  Child get child => viewModelBinding.read(spec);
-  int get hash => spec.hashCode;
-  void init() => viewModelBinding.listen(spec, onChanged: () => print(spec));
+  Child get child => viewModelBinding.read(_spec);
+  int get hash => _spec.hashCode;
+  void init() => viewModelBinding.listen(_spec, onChanged: () => print(_spec));
 }
 class SubPage extends Page {
   SubPage() : super(1);
 }
 class Other {
-  final Object spec;
-  Other(this.spec);
+  final Object _spec;
+  Other(this._spec);
 }
 class SubOther extends Other {
   SubOther() : super(1);
   @override
-  Object get spec => super.spec;
+  Object get _spec => super._spec;
 }
-Object read(Other other) => other.spec;
+Object read(Other other) => other._spec;
 ''';
     return checkFix(
       ViewModelRuleKind.temporarySpec,
-      library('final spec = [[ViewModelSpec(builder: create)]]'),
-      library('static final spec = ViewModelSpec(builder: create)'),
+      library('final _spec = [[ViewModelSpec(builder: create)]]'),
+      library('static final _spec = ViewModelSpec(builder: create)'),
     );
   }
 
   // A static field is shared by all objects, and only its own class can use its
   // plain name. A field that refers to a top-level spec has no such limits.
+  // Another library can use the field of `Public`.
   Future<void>
   test_fix_extracts_the_spec_of_a_field_that_cannot_be_static() async {
     await check('''
 class Child with ViewModel {}
 final otherSpec = ViewModelSpec(builder: Child.new);
-class Read {
+class Public {
   final spec = [[ViewModelSpec(builder: Child.new)]];
 }
-Object read(Read page) => page.spec;
+class Read {
+  final _spec = [[ViewModelSpec(builder: Child.new)]];
+}
+Object read(Read page) => page._spec;
 class ReadByThis {
-  final spec = [[ViewModelSpec(builder: Child.new)]];
-  Object get again => this.spec;
+  final _spec = [[ViewModelSpec(builder: Child.new)]];
+  Object get again => this._spec;
 }
 class ReadByOther {
-  final spec = [[ViewModelSpec(builder: Child.new)]];
-  bool isLike(ReadByOther other) => other.spec == spec;
+  final _spec = [[ViewModelSpec(builder: Child.new)]];
+  bool isLike(ReadByOther other) => other._spec == _spec;
 }
 class Matched {
-  final spec = [[ViewModelSpec(builder: Child.new)]];
+  final _spec = [[ViewModelSpec(builder: Child.new)]];
 }
 Object? match(Object page) => switch (page) {
-  Matched(:final spec) => spec,
+  Matched(:final _spec) => _spec,
   _ => null,
 };
 class Assigned {
-  ViewModelSpec<Child> spec = [[ViewModelSpec(builder: Child.new)]];
-  void replace() => spec = otherSpec;
+  ViewModelSpec<Child> _spec = [[ViewModelSpec(builder: Child.new)]];
+  void replace() => _spec = otherSpec;
 }
 class SetByParameter {
-  ViewModelSpec<Child> spec = [[ViewModelSpec(builder: Child.new)]];
-  SetByParameter(this.spec);
+  ViewModelSpec<Child> _spec = [[ViewModelSpec(builder: Child.new)]];
+  SetByParameter(this._spec);
 }
 class SetByInitializer {
-  ViewModelSpec<Child> spec = [[ViewModelSpec(builder: Child.new)]];
-  SetByInitializer() : spec = otherSpec;
+  ViewModelSpec<Child> _spec = [[ViewModelSpec(builder: Child.new)]];
+  SetByInitializer() : _spec = otherSpec;
 }
 class Base {
-  final spec = [[ViewModelSpec(builder: Child.new)]];
+  final _spec = [[ViewModelSpec(builder: Child.new)]];
 }
 class Derived extends Base {
-  Object get again => spec;
+  Object get again => _spec;
 }
 mixin Mixed {
-  final spec = [[ViewModelSpec(builder: Child.new)]];
+  final _spec = [[ViewModelSpec(builder: Child.new)]];
 }
 class Mixing with Mixed {
-  Object get again => spec;
+  Object get again => _spec;
 }
 class Extended {
-  final spec = [[ViewModelSpec(builder: Child.new)]];
+  final _spec = [[ViewModelSpec(builder: Child.new)]];
 }
 extension on Extended {
-  Object get again => spec;
+  Object get again => _spec;
 }
 abstract class Template {
-  ViewModelSpec<Child> get spec;
+  ViewModelSpec<Child> get _spec;
 }
 class Overriding extends Template {
   @override
-  final spec = [[ViewModelSpec(builder: Child.new)]];
+  final _spec = [[ViewModelSpec(builder: Child.new)]];
 }
 class Overridden {
-  final spec = [[ViewModelSpec(builder: Child.new)]];
+  final _spec = [[ViewModelSpec(builder: Child.new)]];
 }
 class Special extends Overridden {
   @override
-  final spec = otherSpec;
+  final _spec = otherSpec;
 }
 class OverriddenByMixin {
-  final spec = [[ViewModelSpec(builder: Child.new)]];
+  final _spec = [[ViewModelSpec(builder: Child.new)]];
 }
 mixin SpecialMixin on OverriddenByMixin {
   @override
-  final spec = otherSpec;
+  final _spec = otherSpec;
 }
 class Several {
-  final spec = [[ViewModelSpec(builder: Child.new)]], name = 'several';
+  final _spec = [[ViewModelSpec(builder: Child.new)]], name = 'several';
 }
 ''');
     const kind = ViewModelRuleKind.temporarySpec;
     expect(await applyFixes(kind, result), everyElement(isNull));
     for (final fixed in await applyFixes(kind, result, fix: 1)) {
-      expect(fixed, contains(' spec = _childSpec'));
+      expect(fixed, contains('spec = _childSpec'));
       await checkCompiles(fixed!);
     }
   }
@@ -1469,6 +2245,73 @@ final ViewModelSpecWithArg<Auth, int> _authSpec = ViewModelSpec.arg(builder: (ro
   }
 
   // An argument that is evaluated once must not differ from call to call.
+  Future<void> test_fix_leaves_the_comments_behind_a_member_1() => checkFix(
+    ViewModelRuleKind.temporarySpec,
+    '''
+class Child with ViewModel {}
+final binding = ViewModelBinding();
+Child get child => binding.read([[ViewModelSpec(builder: Child.new)]]); /* a */ // b
+
+/// The next one.
+final next = 1;
+''',
+    '''
+class Child with ViewModel {}
+final binding = ViewModelBinding();
+Child get child => binding.read(_childSpec); /* a */ // b
+
+final ViewModelSpec<Child> _childSpec = ViewModelSpec(builder: Child.new);
+
+/// The next one.
+final next = 1;
+''',
+    fix: 1,
+  );
+
+  Future<void> test_fix_leaves_the_comments_behind_a_member_2() => checkFix(
+    ViewModelRuleKind.temporarySpec,
+    '''
+class Child with ViewModel {}
+class Page with ViewModelStateMixin {
+  Child get child => viewModelBinding.read([[ViewModelSpec(builder: Child.new)]]);
+} // Page
+// The end.''',
+    '''
+class Child with ViewModel {}
+class Page with ViewModelStateMixin {
+  Child get child => viewModelBinding.read(_childSpec);
+} // Page
+
+final ViewModelSpec<Child> _childSpec = ViewModelSpec(builder: Child.new);
+// The end.''',
+    fix: 1,
+  );
+
+  Future<void> test_fix_extracts_a_builder_with_its_own_names() => checkFix(
+    ViewModelRuleKind.temporarySpec,
+    '''
+class Child with ViewModel { Child(int id); }
+final binding = ViewModelBinding();
+Child get child => binding.read([[ViewModelSpec(builder: () {
+  final (id, _) = (1, 2);
+  T same<T>(T value) => value;
+  try { return Child(same(id)); } catch (error) { throw Exception(error); }
+})]]);
+''',
+    '''
+class Child with ViewModel { Child(int id); }
+final binding = ViewModelBinding();
+Child get child => binding.read(_childSpec);
+
+final ViewModelSpec<Child> _childSpec = ViewModelSpec(builder: () {
+  final (id, _) = (1, 2);
+  T same<T>(T value) => value;
+  try { return Child(same(id)); } catch (error) { throw Exception(error); }
+});
+''',
+    fix: 1,
+  );
+
   Future<void> test_fix_extracts_specs_with_stable_arguments() async {
     await check('''
 enum Tab { home }
@@ -1802,6 +2645,35 @@ final ViewModelSpec<_Cart> _cartSpec = ViewModelSpec(builder: _Cart.new);
     fix: 1,
   );
 
+  // The type parameter does not reach the new variable.
+  Future<void> test_fix_extracts_a_spec_of_a_type_that_the_class_hides() =>
+      checkFix(
+        ViewModelRuleKind.temporarySpec,
+        '''
+class Child with ViewModel {}
+Child create() => Child();
+class Page<Child> with ViewModelStateMixin {
+  void init() {
+    final child = viewModelBinding.read([[ViewModelSpec(builder: create)]]);
+    print(child);
+  }
+}
+''',
+        '''
+class Child with ViewModel {}
+Child create() => Child();
+class Page<Child> with ViewModelStateMixin {
+  void init() {
+    final child = viewModelBinding.read(_childSpec);
+    print(child);
+  }
+}
+
+final ViewModelSpec<Child> _childSpec = ViewModelSpec(builder: create);
+''',
+        fix: 1,
+      );
+
   Future<void> test_fix_does_not_extract_a_private_type() async {
     newFile('$testPackageLibPath/auth.dart', '''
 import 'package:view_model/view_model.dart';
@@ -1939,12 +2811,64 @@ void main() {
   ViewModelBinding().read(spec);
 }
 ''');
+
+  Future<void> test_replacements_of_a_stable_spec() => check('''
+class Child with ViewModel {}
+final spec = ViewModelSpec(builder: Child.new);
+Future<void> main() async {
+  final restore = spec.overrideWith(ViewModelSpec(builder: Child.new));
+  restore();
+  await spec.runWithOverride(ViewModelSpec(builder: Child.new), () async {
+    ViewModelBinding().read([[ViewModelSpec(builder: Child.new)]]);
+  });
+  final fake = [[ViewModelSpec(builder: Child.new)]];
+  spec.setProxy(fake);
+}
+''');
+
+  Future<void> test_specs_that_an_initializer_chooses() => check('''
+class Child with ViewModel {}
+class Box<T> with ViewModel {}
+const demo = bool.fromEnvironment('demo');
+final either = demo
+    ? ViewModelSpec(builder: Child.new)
+    : (ViewModelSpec(builder: Child.new));
+final proxied = ViewModelSpec(builder: Child.new)
+  ..setProxy(ViewModelSpec(builder: Child.new));
+ViewModelSpec<Box<T>> boxSpec<T>() => demo
+    ? ViewModelSpec<Box<T>>(builder: Box.new)
+    : ViewModelSpec<Box<T>>(builder: Box.new);
+class Specs {
+  static final child = switch (demo) {
+    true => ViewModelSpec(builder: Child.new),
+    false => either,
+  };
+  final field = demo ? [[ViewModelSpec(builder: Child.new)]] : either;
+}
+ViewModelSpec<Child> create() =>
+    demo ? [[ViewModelSpec(builder: Child.new)]] : either;
+void main() {
+  final local = [[ViewModelSpec(builder: Child.new)]]..build();
+  ViewModelBinding().read(local);
+}
+''');
 }
 
 @reflectiveTest
 class SpecTypeMismatchTest extends _ViewModelTest {
   @override
   String get analysisRule => 'view_model_spec_type_mismatch';
+
+  Future<void> test_type_parameters_whose_bounds_form_a_cycle() =>
+      checkErrorsOnly('''
+class Page<V extends V> with ViewModelStateMixin {
+  V first(V value) => value;
+  V second(V value) { return first(value); }
+}
+class Pair<A extends B, B extends A> {
+  A first(A value) { final copy = value; return copy; }
+}
+''');
 
   Future<void> test_receiver_type_replaces_the_spec_type() => check('''
 class Auth with ViewModel {}
@@ -2789,6 +3713,191 @@ abstract class Base<VM extends Auth> with ViewModelStateMixin {
 }
 ''',
   );
+
+  // Here, `VM` is the type parameter of the method.
+  Future<void> test_fix_skips_a_hidden_type_parameter() =>
+      checkFix(ViewModelRuleKind.specTypeMismatch, '''
+class Auth with ViewModel {}
+abstract class Base<VM extends Auth> with ViewModelStateMixin {
+  ViewModelFactory<VM> get spec;
+  Auth find<VM extends Auth>() => [[viewModelBinding.watch(spec)]];
+}
+''', null);
+
+  // By default, the builder writes the bound of most of these.
+  Future<void> test_fix_writes_the_type_parameter_of_any_declaration() async {
+    await check('''
+class Auth with ViewModel {}
+mixin InMixin<VM extends Auth> {
+  Auth find(ViewModelBinding binding, ViewModelFactory<VM> spec) =>
+      [[binding.read(spec)]];
+}
+extension InExtension<VM extends Auth> on ViewModelFactory<VM> {
+  Auth find(ViewModelBinding binding) => [[binding.read(this)]];
+}
+extension type InExtensionType<VM extends Auth>(ViewModelFactory<VM> spec) {
+  Auth find(ViewModelBinding binding) => [[binding.read(spec)]];
+}
+enum InEnum<VM extends Auth> {
+  one<Auth>();
+  Auth find(ViewModelBinding binding, ViewModelFactory<VM> spec) =>
+      [[binding.read(spec)]];
+}
+Auth inFunction<VM extends Auth>(
+  ViewModelBinding binding, ViewModelFactory<VM> spec) {
+  Auth inner() => [[binding.read(spec)]];
+  return inner();
+}
+Object inLocalFunction(ViewModelBinding binding) {
+  Auth find<VM extends Auth>(ViewModelFactory<VM> spec) =>
+      [[binding.read(spec)]];
+  return find;
+}
+Auth Function<T extends Auth>(ViewModelFactory<T>) inClosure(
+  ViewModelBinding binding) =>
+    <VM extends Auth>(ViewModelFactory<VM> spec) => [[binding.read(spec)]];
+''');
+    for (final fixed in await applyFixes(
+      ViewModelRuleKind.specTypeMismatch,
+      result,
+    )) {
+      expect(fixed, contains('read<VM>('));
+      await checkCompiles(fixed!);
+    }
+  }
+
+  Future<void> test_fix_writes_the_class_around_the_call() => checkFix(
+    ViewModelRuleKind.specTypeMismatch,
+    '''
+class Auth with ViewModel {}
+class AuthImpl extends Auth {
+  Auth get other => [[viewModelBinding.read(authSpec)]];
+}
+final authSpec = ViewModelSpec(builder: AuthImpl.new);
+''',
+    '''
+class Auth with ViewModel {}
+class AuthImpl extends Auth {
+  Auth get other => viewModelBinding.read<AuthImpl>(authSpec);
+}
+final authSpec = ViewModelSpec(builder: AuthImpl.new);
+''',
+  );
+
+  Future<void> test_fix_skips_a_hidden_type() =>
+      checkAround(_typeParameters, name: 'AuthImpl', type: null);
+
+  Future<void> test_fix_writes_a_type_that_nothing_hides() =>
+      checkAround(_typeParameters, name: 'Other', type: 'AuthImpl');
+
+  /// Calls inside each kind of declaration that has type parameters.
+  static const _typeParameters = '''
+import 'auth.dart';
+class InClass<NAME> with ViewModelStateMixin {
+  Auth find() => [[viewModelBinding.read(authSpec)]];
+}
+class InMethod with ViewModelStateMixin {
+  Auth find<NAME>() => [[viewModelBinding.read(authSpec)]];
+}
+Auth inFunction<NAME>(ViewModelBinding binding) => [[binding.read(authSpec)]];
+void inLocalFunction(ViewModelBinding binding) {
+  Auth find<NAME>() => [[binding.read(authSpec)]];
+  find();
+}
+Auth Function<T>() inClosure(ViewModelBinding binding) =>
+    <NAME>() => [[binding.read(authSpec)]];
+''';
+
+  Future<void> test_fix_skips_a_hidden_prefix() =>
+      checkAround(_members, name: 'auth', type: null);
+
+  Future<void> test_fix_writes_a_prefix_that_nothing_hides() =>
+      checkAround(_members, name: 'other', type: 'auth.AuthImpl');
+
+  /// Calls next to each kind of declaration that can have the name of a prefix.
+  static const _members = '''
+import 'auth.dart' show Auth, authSpec;
+import 'auth.dart' as auth show AuthImpl;
+auth.AuthImpl? used;
+class Getter with ViewModelStateMixin {
+  int get NAME => 0;
+  Auth find() => [[viewModelBinding.read(authSpec)]];
+}
+class Setter with ViewModelStateMixin {
+  set NAME(int value) {}
+  Auth find() => [[viewModelBinding.read(authSpec)]];
+}
+class Method with ViewModelStateMixin {
+  void NAME() {}
+  Auth find() => [[viewModelBinding.read(authSpec)]];
+}
+class Field with ViewModelStateMixin {
+  static const NAME = 0;
+  Auth find() => [[viewModelBinding.read(authSpec)]];
+}
+enum Constant {
+  NAME;
+  Auth find(ViewModelBinding binding) => [[binding.read(authSpec)]];
+}
+extension Extension on ViewModelBinding {
+  int get NAME => 0;
+  Auth find() => [[this.read(authSpec)]];
+}
+extension type Representation(int NAME) {
+  Auth find(ViewModelBinding binding) => [[binding.read(authSpec)]];
+}
+Auth parameter(ViewModelBinding binding, int NAME) =>
+    [[binding.read(authSpec)]];
+Auth variable(ViewModelBinding binding) {
+  final NAME = 0;
+  return [[binding.read(authSpec)]];
+}
+Auth localFunction(ViewModelBinding binding) {
+  void NAME() {}
+  return [[binding.read(authSpec)]];
+}
+List<Auth> loop(ViewModelBinding binding) => [
+  for (final NAME in [0]) [[binding.read(authSpec)]],
+];
+Auth? pattern(ViewModelBinding binding, Object value) => switch (value) {
+  int NAME => [[binding.read(authSpec)]],
+  _ => null,
+};
+Auth? caught(ViewModelBinding binding) {
+  try {
+    return null;
+  } catch (NAME) {
+    return [[binding.read(authSpec)]];
+  }
+}
+''';
+
+  /// Fixes the calls in [source], where the declarations around them have
+  /// [name], and expects them to write [type], or no edit when it is null.
+  Future<void> checkAround(
+    String source, {
+    required String name,
+    required String? type,
+  }) async {
+    newFile('$testPackageLibPath/auth.dart', '''
+import 'package:view_model/view_model.dart';
+class Auth with ViewModel {}
+class AuthImpl extends Auth {}
+final authSpec = ViewModelSpec(builder: AuthImpl.new);
+''');
+    await check(source.replaceAll('NAME', name));
+    for (final fixed in await applyFixes(
+      ViewModelRuleKind.specTypeMismatch,
+      result,
+    )) {
+      if (type == null) {
+        expect(fixed, isNull);
+      } else {
+        expect(fixed, contains('read<$type>(authSpec)'));
+        await checkCompiles(fixed!);
+      }
+    }
+  }
 
   Future<void> test_fix_imports_the_spec_type_1() => checkImport('');
 

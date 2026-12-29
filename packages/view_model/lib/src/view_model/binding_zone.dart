@@ -130,11 +130,12 @@ class ViewModelBindingHandler {
   ///
   /// `Store` calls the builder before the resulting instance can receive its
   /// first `addRef`, so constructor/onCreate dependency access falls back to
-  /// the binding that is resolving it.
+  /// the binding that is resolving it. A ViewModel that has had an owner is not
+  /// the one that binding resolves, even if it has none now.
   @internal
   List<ViewModelBinding> get constructionExternalOwners {
     final current = externalOwners;
-    if (current.isNotEmpty) return current;
+    if (current.isNotEmpty || _ownerRevision > 0) return current;
     final resolving = _resolvingBinding;
     if (resolving == null ||
         resolving.isDisposed ||

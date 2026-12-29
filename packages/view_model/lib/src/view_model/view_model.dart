@@ -29,6 +29,7 @@ import 'package:view_model/src/get_instance/store.dart';
 import 'package:view_model/src/log.dart';
 import 'package:view_model/src/view_model/config.dart';
 import 'package:view_model/src/view_model/construction_transaction.dart';
+import 'package:view_model/src/view_model/route_observer.dart';
 import 'package:view_model/src/view_model/view_model_binding.dart';
 import 'package:view_model/src/view_model/update_transaction.dart';
 
@@ -40,7 +41,7 @@ import 'state_store.dart';
 /// Dispatch iterates a snapshot and must skip callbacks removed meanwhile.
 /// Counting registrations answers that without scanning the list, and keeps
 /// duplicates of one callback independent.
-class _ListenerList<F extends Function> {
+class _ListenerList<F extends Object> {
   final List<F> _ordered = [];
   final Map<F, int> _registrations = HashMap();
 
@@ -71,6 +72,17 @@ class _ListenerList<F extends Function> {
     _ordered.clear();
     _registrations.clear();
   }
+}
+
+/// A cancellation that runs [cancel] only the first time. A repeated call must
+/// not remove another registration of the same callback.
+void Function() _once(void Function() cancel) {
+  var isCancelled = false;
+  return () {
+    if (isCancelled) return;
+    isCancelled = true;
+    cancel();
+  };
 }
 
 /// A ViewModel implementation that extends Flutter's [ChangeNotifier].
@@ -164,8 +176,7 @@ mixin class ViewModel
   ViewModelBindingInterface get vef => viewModelBinding;
 
   late InstanceArg _instanceArg;
-  static final RouteObserver<PageRoute> routeObserver =
-      RouteObserver<PageRoute>();
+  static final RouteObserver<PageRoute> routeObserver = PauseRouteObserver();
 
   /// Gets the tag associated with this ViewModel instance.
   ///
@@ -176,8 +187,7 @@ mixin class ViewModel
   static bool _initialized = false;
   static bool _initializedDevtool = false;
 
-  static final List<ViewModelLifecycle> _viewModelLifecycles =
-      List.empty(growable: true);
+  static final _viewModelLifecycles = _ListenerList<ViewModelLifecycle>();
 
   /// Attempts to read a ViewModel instance by [key] or [tag].
   ///
@@ -324,6 +334,7 @@ mixin class ViewModel
   /// including creation, binding addition/removal, and disposal.
   ///
   /// Returns a function that can be called to remove the lifecycle observer.
+  /// Calling it again has no effect.
   ///
   /// Example:
   /// ```dart
@@ -333,9 +344,7 @@ mixin class ViewModel
   /// ```
   static Function() addLifecycle(ViewModelLifecycle lifecycle) {
     _viewModelLifecycles.add(lifecycle);
-    return () {
-      _viewModelLifecycles.remove(lifecycle);
-    };
+    return _once(() => _viewModelLifecycles.remove(lifecycle));
   }
 
   /// Removes a global lifecycle observer.
@@ -362,9 +371,14 @@ mixin class ViewModel
   @internal
   ViewModelDependencyBinding? get dependencyBindingIfCreated =>
       _dependencyBinding;
-  bool _isDisposed = false;
+  bool _isCleanedUp = false;
 
-  /// Returns `true` if this ViewModel has been disposed.
+  // The rollback of a failed builder has already released what it registered,
+  // and nothing disposes the ViewModel later.
+  bool get _isDisposed => _isCleanedUp || (_construction?.hasFailed ?? false);
+
+  /// Returns `true` if this ViewModel has been disposed, or if its builder
+  /// failed.
   ///
   /// Once disposed, the ViewModel should not be used and will throw errors if
   /// methods are called on it.
@@ -452,7 +466,8 @@ mixin class ViewModel
   /// Adds a listener to this ViewModel that will be called when
   /// [notifyListeners] is invoked.
   ///
-  /// Returns a function that can be called to remove the listener.
+  /// Returns a function that can be called to remove the listener. Calling it
+  /// again has no effect.
   ///
   /// Parameters:
   /// - [onChanged]: The callback function to invoke when the ViewModel changes
@@ -467,7 +482,7 @@ mixin class ViewModel
   /// ```
   Function() listen({required VoidCallback onChanged}) {
     _listeners.add(onChanged);
-    return () => _listeners.remove(onChanged);
+    return _once(() => _listeners.remove(onChanged));
   }
 
   /// Notifies all registered listeners that this ViewModel has changed.
@@ -498,11 +513,10 @@ mixin class ViewModel
     });
   }
 
-  /// Initializes the ViewModel system.
+  /// Sets the global configuration and lifecycle observers.
   ///
-  /// This method must be called before using any ViewModels in your
-  /// application.
-  /// It sets up the global configuration and lifecycle observers.
+  /// Calling this is optional. Do it once at startup, before the first
+  /// ViewModel is used, if the defaults do not fit.
   ///
   /// Parameters:
   /// - [config]: Optional configuration to customize ViewModel behavior
@@ -528,7 +542,7 @@ mixin class ViewModel
     if (config != null) {
       _config = config;
     }
-    _viewModelLifecycles.addAll(lifecycles);
+    lifecycles.forEach(_viewModelLifecycles.add);
     _initDevtool();
   }
 
@@ -549,7 +563,8 @@ mixin class ViewModel
 
   /// Initializes DevTools integration if in debug mode.
   ///
-  /// This method is called automatically by [initialize] and sets up:
+  /// This method is called by [initialize], or when the first binding or
+  /// ViewModel is created, and sets up:
   /// - Dependency tracking for DevTools visualization
   /// - DevTools service for runtime inspection
   ///
@@ -591,55 +606,72 @@ mixin class ViewModel
     DevToolTracker.instance.disposeBinding(bindingId);
   }
 
+  /// Calls [notify] for every observer. One that is added meanwhile hears only
+  /// later events, and one that is removed meanwhile hears nothing more.
+  static void _notifyLifecycles(
+    ErrorType type,
+    String hook,
+    void Function(ViewModelLifecycle observer) notify,
+  ) {
+    for (final observer in _viewModelLifecycles.snapshot()) {
+      if (!_viewModelLifecycles.contains(observer)) continue;
+      try {
+        notify(observer);
+      } catch (e, stack) {
+        reportViewModelError(e, stack, type, 'Lifecycle observer $hook error');
+      }
+    }
+  }
+
   @override
   @protected
   @mustCallSuper
   void onCreate(InstanceArg arg) {
     _initDevtool();
     _instanceArg = arg;
-    for (final element in _viewModelLifecycles) {
-      try {
-        element.onCreate(this, arg);
-      } catch (e, stack) {
-        reportViewModelError(
-            e, stack, ErrorType.lifecycle, 'Lifecycle observer onCreate error');
-      }
-    }
+    _notifyLifecycles(
+      ErrorType.lifecycle,
+      'onCreate',
+      (it) => it.onCreate(this, arg),
+    );
   }
 
   @protected
   @mustCallSuper
   @override
   void onBind(InstanceArg arg, String bindingId) {
-    for (final element in _viewModelLifecycles) {
-      try {
-        element.onBind(this, arg, bindingId);
-      } catch (e, stack) {
-        reportViewModelError(
-            e, stack, ErrorType.lifecycle, 'Lifecycle observer onBind error');
-      }
-    }
+    _notifyLifecycles(
+      ErrorType.lifecycle,
+      'onBind',
+      (it) => it.onBind(this, arg, bindingId),
+    );
   }
 
   @protected
   @mustCallSuper
   @override
   void onUnbind(InstanceArg arg, String bindingId) {
-    for (final element in _viewModelLifecycles) {
-      try {
-        element.onUnbind(this, arg, bindingId);
-      } catch (e, stack) {
-        reportViewModelError(
-            e, stack, ErrorType.lifecycle, 'Lifecycle observer onUnbind error');
-      }
-    }
+    _notifyLifecycles(
+      ErrorType.lifecycle,
+      'onUnbind',
+      (it) => it.onUnbind(this, arg, bindingId),
+    );
   }
 
   @override
   @mustCallSuper
   @protected
-  void onDispose(InstanceArg arg) {
-    _isDisposed = true;
+  void onDispose(InstanceArg arg) => _cleanUp(arg);
+
+  /// Cleans up [viewModel] after its `onDispose` threw. An override that threw
+  /// only after it called super has already done so.
+  @internal
+  static void finishDispose(ViewModel viewModel, InstanceArg arg) =>
+      viewModel._cleanUp(arg);
+
+  void _cleanUp(InstanceArg arg) {
+    if (_isCleanedUp) return;
+    _isCleanedUp = true;
     try {
       _autoDisposeController.dispose();
     } catch (e, stack) {
@@ -664,14 +696,11 @@ mixin class ViewModel
       reportViewModelError(
           e, stack, ErrorType.dispose, '$runtimeType dispose() error');
     }
-    for (final element in _viewModelLifecycles) {
-      try {
-        element.onDispose(this, arg);
-      } catch (e, stack) {
-        reportViewModelError(
-            e, stack, ErrorType.dispose, 'Lifecycle observer onDispose error');
-      }
-    }
+    _notifyLifecycles(
+      ErrorType.dispose,
+      'onDispose',
+      (it) => it.onDispose(this, arg),
+    );
   }
 
   @protected
@@ -723,7 +752,7 @@ abstract class StateViewModel<T> with ViewModel {
   /// Parameters:
   /// - [onChanged]: Callback that receives (previousState, currentState)
   ///
-  /// Returns a function to remove the listener.
+  /// Returns a function to remove the listener. Calling it again has no effect.
   ///
   /// Example:
   /// ```dart
@@ -739,7 +768,7 @@ abstract class StateViewModel<T> with ViewModel {
     required void Function(T previous, T state) onChanged,
   }) {
     _stateListeners.add(onChanged);
-    return () => _stateListeners.remove(onChanged);
+    return _once(() => _stateListeners.remove(onChanged));
   }
 
   /// Adds a listener for a selected property derived from the state.
@@ -792,6 +821,9 @@ abstract class StateViewModel<T> with ViewModel {
     _stateListeners.add(wrapper);
     return () => _stateListeners.remove(wrapper);
   }
+
+  @override
+  bool get hasListeners => super.hasListeners || _stateListeners.isNotEmpty;
 
   late final T initState;
 

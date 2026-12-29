@@ -7,7 +7,8 @@ class GenSpec {
   /// Optional string templates for cache key and tag.
   /// When the generated spec has arguments, templates support
   /// using constructor parameter names via `$name` interpolation.
-  /// Example: `key: 'user-$id:$page'`.
+  /// A template has to be a raw string, because an annotation cannot see the
+  /// parameters itself. Example: `key: r'user-$id:$page'`.
   final Object? key;
   final Object? tag;
 
@@ -23,7 +24,7 @@ class GenSpec {
 const GenSpec genSpec = GenSpec();
 
 /// Marker type to carry a code expression string in annotations.
-/// The generator will unwrap `Expr(code)` and emit `code` as an
+/// The generator will unwrap `Expression(code)` and emit `code` as an
 /// expression inside builder closures, instead of a string literal.
 class Expression {
   final String code;

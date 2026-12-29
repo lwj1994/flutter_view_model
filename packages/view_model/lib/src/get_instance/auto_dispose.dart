@@ -103,6 +103,13 @@ class AutoDisposeInstanceController {
     }
   }
 
+  void _requireOwned(InstanceHandle notifier) {
+    _requireLive(notifier);
+    if (!notifier.containsDirectBinding(viewModelBinding.id)) {
+      throw ViewModelError('Ownership was released while binding an instance.');
+    }
+  }
+
   void _validateAttachment(InstanceHandle notifier) {
     _requireLive(notifier);
     if (!_notifierListeners.containsKey(notifier) &&
@@ -148,11 +155,7 @@ class AutoDisposeInstanceController {
       // bindOwner commits both ownership views before publishing callbacks.
       notifier.bindOwner(viewModelBinding);
       if (identical(_notifierListeners[notifier], listener)) publish?.call();
-      _requireLive(notifier);
-      if (!notifier.containsDirectBinding(viewModelBinding.id)) {
-        throw ViewModelError(
-            'Ownership was released while binding an instance.');
-      }
+      _requireOwned(notifier);
       // Return this attempt's token even if onBind installed a replacement.
       // Batch rollback compares identities before releasing ownership.
       return listener;
@@ -244,6 +247,8 @@ class AutoDisposeInstanceController {
         if (registration != null) added[notifier] = registration;
         result.add(notifier.instance);
       }
+      // A lifecycle hook of one member can release another.
+      notifiers.forEach(_requireOwned);
       return result;
     } catch (_) {
       for (final entry in added.entries.toList(growable: false).reversed) {
@@ -258,10 +263,13 @@ class AutoDisposeInstanceController {
   /// Executes an action for all tracked ViewModel instances.
   ///
   /// This method iterates through all tracked instance notifiers and applies
-  /// the given action to each ViewModel instance.
+  /// the given action to each ViewModel instance. The action may resolve an
+  /// instance, which it does not visit, or release one that it has not visited.
   void performForAllInstances(void Function(ViewModel viewModel) action) {
-    for (final notifier in _instanceNotifiers) {
-      if (!notifier.isDisposed && notifier.instance is ViewModel) {
+    for (final notifier in _instanceNotifiers.toList(growable: false)) {
+      if (_notifierListeners.containsKey(notifier) &&
+          !notifier.isDisposed &&
+          notifier.instance is ViewModel) {
         try {
           action(notifier.instance as ViewModel);
         } catch (e, stack) {

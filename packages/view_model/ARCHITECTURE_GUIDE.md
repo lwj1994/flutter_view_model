@@ -167,10 +167,12 @@ The managed dependency graph must remain acyclic:
 - A diamond is valid and is not treated as a cycle.
 
 Builder or constructor failure is atomic: tentative dependency scopes,
-children, listeners, and owner paths are rolled back. An `onCreate` exception
-keeps the existing lifecycle policy: it is reported through
-`ViewModelConfig.onError`, or `FlutterError.reportError` when no handler is set,
-and the constructed instance stays in use.
+children, listeners, and owner paths are rolled back, and the `addDispose`
+callbacks registered so far run. The ViewModel then counts as disposed, also for
+async work that its constructor started. An `onCreate` exception keeps the
+existing lifecycle policy: it is reported through `ViewModelConfig.onError`, or
+`FlutterError.reportError` when no handler is set, and the constructed instance
+stays in use.
 
 Ownership writes use the handle's `bindOwner` / `unbindOwner` entry points.
 Resolution validates the dependency edge, registers adjacency and disposal
@@ -198,8 +200,8 @@ policy.
   `super.onDispose(arg)`. Do not resolve them from `dispose()` or an
   `addDispose` callback, which run after that point.
 - `ViewModel.reset()` rejects every resolution, including one in `onDispose`.
-  An `onDispose` that throws before `super.onDispose(arg)` skips the remaining
-  cleanup of that ViewModel, so dispose the owning binding before a reset. An
+  If an override throws, the ViewModel still cleans up, but the rest of that
+  override is skipped, so dispose the owning binding before a reset. An
   `aliveForever` instance outlives its binding; `recycle` it between the two. If
   it is recycled earlier, an owner that is still alive can create it again.
 - An `addDispose` callback registered after disposal runs immediately.

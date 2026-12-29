@@ -103,6 +103,21 @@ class _FarewellViewModel with ViewModel {
   }
 }
 
+/// Cleans up only once its async farewell has ended.
+class _AsyncFarewellViewModel extends _FarewellViewModel {
+  _AsyncFarewellViewModel(super.counterSpec, this.sent, VoidCallback cleanUp) {
+    addDispose(cleanUp);
+  }
+
+  final Future<void> sent;
+
+  @override
+  Future<void> onDispose(InstanceArg arg) async {
+    await sent;
+    super.onDispose(arg);
+  }
+}
+
 /// Changes its state while it is released, like a player that stops.
 class _PlayerViewModel extends _CounterViewModel {
   @override
@@ -226,6 +241,35 @@ void main() {
     owner.dispose();
 
     expect(keeper.viewModel.state, 1);
+  });
+
+  test('an async onDispose cleans up when it calls super', () async {
+    final sent = Completer<void>();
+    var cleanups = 0;
+    final owner = _TestBinding(
+      ViewModelSpec<_AsyncFarewellViewModel>(
+        builder: () => _AsyncFarewellViewModel(
+          ViewModelSpec(builder: _CounterViewModel.new, key: 'async-farewell'),
+          sent.future,
+          () => cleanups++,
+        ),
+      ),
+    );
+    final viewModel = owner.viewModel;
+    final counter = viewModel.counter;
+
+    owner.dispose();
+    await pumpEventQueue();
+    expect(cleanups, 0);
+    expect(viewModel.isDisposed, isFalse);
+    expect(counter.isDisposed, isFalse);
+
+    sent.complete();
+    await pumpEventQueue();
+    expect(counter.state, 1);
+    expect(cleanups, 1);
+    expect(viewModel.isDisposed, isTrue);
+    expect(counter.isDisposed, isTrue);
   });
 
   test('a disposed binding can recycle an instance that outlives it', () {
@@ -364,10 +408,14 @@ void main() {
       ),
     );
     addTearDown(owner.dispose);
-    expect(owner.viewModel.counter.state, 0);
+    final viewModel = owner.viewModel..addListener(() {});
+    expect(viewModel.counter.state, 0);
 
     ViewModel.reset();
     expect(errors.single, isA<ViewModelError>());
+    // The error ends only the override, not the cleanup of the ViewModel.
+    expect(viewModel.isDisposed, isTrue);
+    expect(viewModel.hasListeners, isFalse);
   });
 
   test('listen* stays on its type when another type uses the same key', () {
@@ -494,6 +542,11 @@ void main() {
     expect(notifications, 1);
 
     facade.dispose();
+    // The other binding is still alive, but nothing would end a new listener.
+    expect(
+      () => facade.listen(owner.spec, onChanged: () => notifications++),
+      throwsA(isA<ViewModelError>()),
+    );
     owner.viewModel.set(2);
     expect(notifications, 1);
   });

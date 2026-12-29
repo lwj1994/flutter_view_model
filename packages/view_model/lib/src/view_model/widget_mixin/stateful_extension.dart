@@ -1,9 +1,10 @@
 library;
 
-import 'package:flutter/scheduler.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:view_model/src/view_model/pause_provider.dart';
 import 'package:view_model/src/view_model/view_model_binding.dart';
+import 'package:view_model/src/view_model/widget_mixin/schedule_rebuild.dart';
 import 'package:view_model/src/view_model/widget_mixin/view_model_binding.dart';
 
 /// Mixin that integrates ViewModels with Flutter's State lifecycle.
@@ -26,14 +27,17 @@ import 'package:view_model/src/view_model/widget_mixin/view_model_binding.dart';
 ///
 /// Example usage:
 /// ```dart
+/// final counterSpec = ViewModelSpec<CounterViewModel>(
+///   builder: CounterViewModel.new,
+/// );
+///
 /// class MyPage extends StatefulWidget {
 ///   @override
 ///   State<MyPage> createState() => _MyPageState();
 /// }
 ///
 /// class _MyPageState extends State<MyPage> with ViewModelStateMixin<MyPage> {
-///   MyViewModel get viewModel =>
-///       viewModelBinding.watch(MyViewModelSpec());
+///   CounterViewModel get viewModel => viewModelBinding.watch(counterSpec);
 ///
 ///   @override
 ///   Widget build(BuildContext context) {
@@ -46,6 +50,7 @@ mixin ViewModelStateMixin<T extends StatefulWidget> on State<T>
   @protected
   late final WidgetViewModelBinding viewModelBinding = WidgetViewModelBinding(
     refreshWidget: _rebuildState,
+    debugOwner: kDebugMode ? '$runtimeType' : '',
   );
 
   /// (Deprecated) Use [viewModelBinding] instead.
@@ -107,17 +112,7 @@ mixin ViewModelStateMixin<T extends StatefulWidget> on State<T>
   }
 
   void _rebuildState() {
-    if (viewModelBinding.isDisposed) return;
-    if (context.mounted &&
-        SchedulerBinding.instance.schedulerPhase !=
-            SchedulerPhase.persistentCallbacks) {
-      setState(() {});
-    } else {
-      SchedulerBinding.instance.addPostFrameCallback((_) {
-        if (!viewModelBinding.isDisposed && context.mounted) {
-          setState(() {});
-        }
-      });
-    }
+    if (viewModelBinding.isDisposed || !mounted) return;
+    scheduleRebuild(context, () => setState(() {}));
   }
 }

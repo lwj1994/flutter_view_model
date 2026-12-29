@@ -6,6 +6,28 @@ import 'package:view_model/view_model.dart';
 
 class _MissingVm with ViewModel {}
 
+class _Page extends StatefulWidget {
+  const _Page();
+
+  @override
+  State<_Page> createState() => _PageState();
+}
+
+/// Has no `initState` of its own, so no frame of it is on the stack that
+/// creates the binding.
+class _PageState extends State<_Page> with ViewModelStateMixin {
+  String get bindingName => viewModelBinding.getName();
+  String get bindingId => viewModelBinding.id;
+
+  @override
+  Widget build(BuildContext context) => const SizedBox();
+}
+
+class _StatelessPage extends StatelessWidget with ViewModelStatelessMixin {
+  @override
+  Widget build(BuildContext context) => const SizedBox();
+}
+
 void main() {
   var assertionsEnabled = false;
   assert(() {
@@ -35,6 +57,20 @@ void main() {
       // The locator catches what capturing throws.
       expect(captured, isFalse);
     }
+  });
+
+  testWidgets('a page is named by its class only in debug mode',
+      (tester) async {
+    await tester.pumpWidget(const _Page());
+    final page = tester.state<_PageState>(find.byType(_Page));
+    expect(page.bindingName,
+        kDebugMode ? startsWith('_PageState#') : 'WidgetViewModelBinding');
+    expect(page.bindingId, startsWith(page.bindingName));
+
+    await tester.pumpWidget(_StatelessPage());
+    final widget = tester.widget<_StatelessPage>(find.byType(_StatelessPage));
+    expect(widget.getViewModelBindingName(),
+        kDebugMode ? startsWith('_StatelessPage#') : 'WidgetViewModelBinding');
   });
 
   testWidgets('missing cached builder asserts or reports and renders empty',

@@ -56,6 +56,13 @@ Future<void> main(List<String> arguments) async {
         ? '${summary.fixes.length} fixes available in $files files.'
         : '${summary.fixes.length} fixes applied in $files files.',
   );
+  if (summary.fixes.isEmpty && summary.remaining.isEmpty) {
+    stdout.writeln(
+      'dart analyze reported no view_model_lint diagnostics. If you expected '
+      'some, check that analysis_options.yaml enables the plugin and that pub '
+      'can download it.',
+    );
+  }
   if (summary.fixes.any((it) => it.code == 'view_model_spec_type_mismatch')) {
     stdout.writeln(
       'Writing the type of a spec changes which instance a call gets. Check '

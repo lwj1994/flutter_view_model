@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:view_model/src/view_model/view_model.dart';
@@ -86,6 +87,11 @@ class TestPage2 extends StatefulWidget {
   State<TestPage2> createState() => _TestPageState3();
 }
 
+/// The part of a binder name that identifies the caller. A browser stack names
+/// a method without its class.
+Matcher _namesCaller(String className, String method) =>
+    contains(kIsWeb ? method : className);
+
 void main() {
   // Initialize the RouteObserver for the mixin to work.
 
@@ -105,7 +111,8 @@ void main() {
     // and file.
     expect(name, isNotNull);
     expect(name, contains('state_mixin_binder_test.dart'));
-    expect(name, contains('_TestPageState'));
+    expect(name, _namesCaller('_TestPageState', 'initState'));
+    expect('_TestPageState'.allMatches(name), hasLength(1));
   });
 
   testWidgets(
@@ -121,9 +128,10 @@ void main() {
     // Assert: Check if the binder name correctly identifies the SUBCLASS.
     expect(name, isNotNull);
     expect(name, contains('state_mixin_binder_test.dart'));
-    // This is the key assertion: it must identify the runtime type
-    // `_TestPageState2`.
-    expect(name, contains('_TestPageState2'));
+    // The code that created the binding is in `_TestPageState2`, and the State
+    // is a `_TestPageState3`.
+    expect(name, _namesCaller('_TestPageState2', 'initState'));
+    expect(name, startsWith('_TestPageState3#'));
   });
 
   testWidgets(
@@ -142,6 +150,6 @@ void main() {
     // Assert: Check file and runtime type markers.
     expect(name, isNotNull);
     expect(name, contains('state_mixin_binder_test.dart'));
-    expect(name, contains('StatelessTestPage'));
+    expect(name, _namesCaller('StatelessTestPage', 'build'));
   });
 }

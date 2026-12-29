@@ -1,8 +1,9 @@
-import 'package:flutter/scheduler.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:view_model/src/view_model/pause_aware.dart';
 import 'package:view_model/src/view_model/pause_provider.dart';
 import 'package:view_model/src/view_model/view_model_binding.dart';
+import 'package:view_model/src/view_model/widget_mixin/schedule_rebuild.dart';
 import 'package:view_model/src/view_model/widget_mixin/view_model_binding.dart';
 
 /// Stateless integration for ViewModel access from widgets.
@@ -77,6 +78,7 @@ class _ViewModelElementReference {
 class _StatelessViewModelElement extends StatelessElement {
   late final WidgetViewModelBinding _binding = WidgetViewModelBinding(
     refreshWidget: _rebuildState,
+    debugOwner: kDebugMode ? '${widget.runtimeType}' : '',
   );
 
   late final _appPauseProvider = AppPauseProvider();
@@ -122,19 +124,7 @@ class _StatelessViewModelElement extends StatelessElement {
     return super.build();
   }
 
-  void _rebuildState() {
-    if (!mounted) return;
-    if (SchedulerBinding.instance.schedulerPhase !=
-        SchedulerPhase.persistentCallbacks) {
-      markNeedsBuild();
-    } else {
-      SchedulerBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
-          markNeedsBuild();
-        }
-      });
-    }
-  }
+  void _rebuildState() => scheduleRebuild(this, markNeedsBuild);
 
   /// Disposes ViewModel listeners when the element is removed.
   @override

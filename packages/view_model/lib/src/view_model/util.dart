@@ -3,11 +3,13 @@
 import 'package:flutter/foundation.dart';
 import 'package:stack_trace/stack_trace.dart';
 
+StackTrace _currentStack() => StackTrace.current;
+
 class StackPathLocator {
-  StackPathLocator({Trace Function() captureTrace = Trace.current})
+  StackPathLocator({StackTrace Function() captureTrace = _currentStack})
       : _captureTrace = captureTrace;
 
-  final Trace Function() _captureTrace;
+  final StackTrace Function() _captureTrace;
   // Cache path information to avoid repeated retrieval
   String? _cachedObjectPath;
 
@@ -21,12 +23,10 @@ class StackPathLocator {
   ///
   /// The result is cached to avoid repeated stack trace analysis.
   ///
-  /// Returns:
-  /// - In debug mode: A string like "lib/pages/counter_page.dart:25"
-  /// - In release mode: An empty string
-  /// - If path cannot be determined: The runtime type as fallback
+  /// Returns an empty string outside debug mode, and if the stack has no frame
+  /// of the application.
   ///
-  /// Example output: `lib/pages/counter_page.dart:25`
+  /// Example output: `my_app/pages/counter_page.dart:25 _CounterPageState`
   String getCurrentObjectPath() {
     if (!kDebugMode) return "";
     try {
@@ -35,30 +35,7 @@ class StackPathLocator {
         return _cachedObjectPath!;
       }
 
-      final frames = _captureTrace().frames;
-
-      Frame? relevantFrame;
-
-      // Skip the frames for Trace.current() and this method itself,
-      // then find the first frame that isn't from the core libraries or
-      // testing frameworks.
-      final candidateFrames = frames.skip(1);
-
-      for (final f in candidateFrames) {
-        final packageName = f.package;
-        if (f.isCore ||
-            packageName == 'flutter' ||
-            packageName == 'flutter_test' ||
-            packageName == 'test_api' ||
-            packageName == 'stack_trace' ||
-            packageName == 'view_model') {
-          continue;
-        }
-        // The first frame that isn't a core/framework/test library is the one.
-        relevantFrame = f;
-        break;
-      }
-
+      final relevantFrame = _applicationFrame(_captureTrace());
       if (relevantFrame != null) {
         final path = relevantFrame.uri.path;
         final line = relevantFrame.line;
@@ -83,5 +60,41 @@ class StackPathLocator {
       }());
       return "";
     }
+  }
+
+  static const _frameworks = [
+    'flutter',
+    'flutter_test',
+    'test_api',
+    'stack_trace',
+    'view_model',
+  ];
+
+  /// The first frame of [stack] that is from neither the core libraries nor a
+  /// framework.
+  static Frame? _applicationFrame(StackTrace stack) {
+    // Every widget with a binding comes here, below about a hundred frames of
+    // Flutter. Parsing them all takes milliseconds, so only the frame that is
+    // looked for is parsed.
+    final lines = '$stack'.split('\n').where((line) => line.startsWith('#'));
+    if (lines.isNotEmpty) {
+      for (final line in lines) {
+        final location = line.lastIndexOf(' (') + 2;
+        final isFramework = line.startsWith('dart:', location) ||
+            _frameworks.any(
+              (it) => line.startsWith('package:$it/', location),
+            );
+        if (!isFramework) return Frame.parseVM(line);
+      }
+      return null;
+    }
+    // Browsers write a stack in other formats.
+    for (final frame in Trace.from(stack).frames) {
+      final isFramework = frame.isCore ||
+          frame.uri.path.contains('dart-sdk/lib/') ||
+          _frameworks.contains(frame.package);
+      if (!isFramework) return frame;
+    }
+    return null;
   }
 }

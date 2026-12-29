@@ -215,7 +215,7 @@ test('counter increments', () {
 class CounterViewModel with ViewModel { ... }
 ```
 
-生成的文件将包含 `counterViewModelSpec`。
+生成的文件将包含 `counterSpec`：类名去掉 `ViewModel` 后缀，首字母小写，再加 `Spec`。
 
 ## 9. 最佳实践
 

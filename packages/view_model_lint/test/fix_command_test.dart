@@ -205,6 +205,17 @@ plugins:
       );
       expect(File('$app/lib/main.dart').readAsStringSync(), _after);
 
+      final done = await dart(['run', 'bin/fix.dart', app]);
+      expect(
+        done.stdout,
+        allOf(
+          contains('0 fixes applied in 0 files.'),
+          isNot(contains('reported no view_model_lint diagnostics')),
+          contains('2 view_model_lint diagnostics need a manual change'),
+        ),
+        reason: output(done),
+      );
+
       final analyzed = await Process.run(
         Platform.resolvedExecutable,
         ['analyze', '--format=machine'],
@@ -225,4 +236,30 @@ plugins:
     },
     timeout: const Timeout(Duration(minutes: 6)),
   );
+
+  test('fix command says when the analysis reports no diagnostics', () async {
+    final root = Directory.systemTemp.createTempSync('view_model_lint_fix_');
+    addTearDown(() => root.deleteSync(recursive: true));
+    File('${root.path}/pubspec.yaml').writeAsStringSync('''
+name: no_plugin
+environment:
+  sdk: '>=3.10.0 <4.0.0'
+''');
+    File('${root.path}/main.dart').writeAsStringSync('void main() {}');
+
+    final run = await Process.run(Platform.resolvedExecutable, [
+      'run',
+      'bin/fix.dart',
+      root.path,
+    ]);
+
+    expect(run.exitCode, 0, reason: '${run.stderr}');
+    expect(
+      run.stdout,
+      allOf(
+        contains('0 fixes applied in 0 files.'),
+        contains('dart analyze reported no view_model_lint diagnostics.'),
+      ),
+    );
+  });
 }

@@ -375,6 +375,19 @@ void main() {
 
       r2();
     });
+
+    test('a remover called twice keeps another registration', () {
+      final observer = TestViewModelLifecycle();
+      final remove = ViewModel.addLifecycle(observer);
+      addTearDown(ViewModel.addLifecycle(observer));
+      remove();
+      remove();
+
+      final binding = ViewModelBinding();
+      addTearDown(binding.dispose);
+      binding.read(ViewModelSpec(builder: TestModel.new));
+      expect(observer.onCreateCount, 1);
+    });
   });
 
   group('Coverage Edge Cases', () {

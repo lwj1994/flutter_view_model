@@ -1,5 +1,5 @@
-import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
+import 'package:view_model/src/view_model/widget_mixin/schedule_rebuild.dart';
 import 'package:view_model/view_model.dart';
 
 /// Rebuilds from one strongly typed value selected from a [StateViewModel].
@@ -81,16 +81,7 @@ class _StateViewModelSelectorState<T, R>
 
   void _scheduleRebuild() {
     if (_disposed || !mounted) return;
-    if (SchedulerBinding.instance.schedulerPhase !=
-        SchedulerPhase.persistentCallbacks) {
-      setState(() {});
-      return;
-    }
-    SchedulerBinding.instance.addPostFrameCallback((_) {
-      if (!_disposed && mounted) {
-        setState(() {});
-      }
-    });
+    scheduleRebuild(context, () => setState(() {}));
   }
 
   @override
@@ -162,18 +153,8 @@ class _State<T> extends State<StateViewModelValueWatcher<T>> {
   }
 
   void _rebuildState() {
-    if (_dispose) return;
-    if (context.mounted &&
-        SchedulerBinding.instance.schedulerPhase !=
-            SchedulerPhase.persistentCallbacks) {
-      setState(() {});
-    } else {
-      SchedulerBinding.instance.addPostFrameCallback((_) {
-        if (!_dispose && context.mounted) {
-          setState(() {});
-        }
-      });
-    }
+    if (_dispose || !mounted) return;
+    scheduleRebuild(context, () => setState(() {}));
   }
 
   @override

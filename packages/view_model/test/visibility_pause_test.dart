@@ -123,6 +123,18 @@ PageRoute<void> _transparentPage() => PageRouteBuilder<void>(
       pageBuilder: (_, __, ___) => const SizedBox.expand(),
     );
 
+/// A transparent page with a host for `Navigator.pages`.
+class _HostPage extends Page<void> {
+  _HostPage(String name) : super(key: ValueKey(name));
+
+  @override
+  Route<void> createRoute(BuildContext context) => PageRouteBuilder<void>(
+        settings: this,
+        opaque: false,
+        pageBuilder: (_, __, ___) => _RoutePausedHost(key: key),
+      );
+}
+
 void main() {
   late ViewModelBinding owner;
   late GlobalKey<NavigatorState> navigator;
@@ -713,6 +725,11 @@ void main() {
           home: home,
         );
 
+    DialogRoute<void> dialog() => DialogRoute<void>(
+          context: navigator.currentContext!,
+          builder: (_) => const SizedBox(),
+        );
+
     /// Expects that a change reaches the host. The host depends on its route,
     /// so a route change alone can show the current state while it is paused.
     Future<void> expectLive(WidgetTester tester) async {
@@ -730,11 +747,13 @@ void main() {
     }
 
     /// Shows two pages, the upper one transparent. The host is in the page that
-    /// [isInUpper] names and keeps its state when that changes.
+    /// [isInUpper] names and keeps its state when that changes. A [nested] page
+    /// is in a Navigator of its own, which has no observer.
     Future<void> pumpTwoPages(
       WidgetTester tester,
-      ValueNotifier<bool> isInUpper,
-    ) async {
+      ValueNotifier<bool> isInUpper, {
+      bool nested = false,
+    }) async {
       addTearDown(isInUpper.dispose);
       final key = GlobalKey();
       Widget page({required bool isUpper}) => ValueListenableBuilder(
@@ -744,10 +763,13 @@ void main() {
                 : const SizedBox(),
           );
       await tester.pumpWidget(app(home: page(isUpper: false)));
-      navigator.currentState!.push(PageRouteBuilder<void>(
-        opaque: false,
-        pageBuilder: (_, __, ___) => page(isUpper: true),
-      ));
+      Route<void> upper({required bool nested}) => PageRouteBuilder<void>(
+            opaque: false,
+            pageBuilder: (_, __, ___) => nested
+                ? Navigator(onGenerateRoute: (_) => upper(nested: false))
+                : page(isUpper: true),
+          );
+      navigator.currentState!.push(upper(nested: nested));
       await tester.pumpAndSettle();
     }
 
@@ -819,6 +841,21 @@ void main() {
       await expectLive(tester);
     });
 
+    testWidgets('resumes when its host moves to a Navigator without observer',
+        (tester) async {
+      final isInUpper = ValueNotifier(false);
+      await pumpTwoPages(tester, isInUpper, nested: true);
+      await expectPaused(tester);
+
+      isInUpper.value = true;
+      await tester.pumpAndSettle();
+      await expectLive(tester);
+
+      isInUpper.value = false;
+      await tester.pumpAndSettle();
+      await expectPaused(tester);
+    });
+
     // Such a host hears only the observer. A widget that depends on its route
     // also subscribes again on every route change.
     group('of a host that is no widget', () {
@@ -836,19 +873,80 @@ void main() {
         below = ModalRoute.of(key.currentContext!)! as PageRoute<void>;
       }
 
-      testWidgets('follows a route it subscribed to once', (tester) async {
+      final uncover = <String, void Function(Route<void> above)>{
+        'is popped': (_) => navigator.currentState!.pop(),
+        'is removed': (above) => navigator.currentState!.removeRoute(above),
+        // These leave a dialog open, so the next page is not directly above.
+        'is removed under a dialog': (above) => navigator.currentState!
+          ..push(dialog())
+          ..removeRoute(above),
+        'is replaced by a dialog': (above) => navigator.currentState!
+            .replace(oldRoute: above, newRoute: dialog()),
+        'gives way to a dialog': (_) => navigator.currentState!
+            .pushAndRemoveUntil(
+                dialog(), (route) => route is! PageRoute || route == below),
+      };
+      for (final MapEntry(key: name, value: leave) in uncover.entries) {
+        testWidgets(
+            'follows a route it subscribed to once: the route above '
+            '$name', (tester) async {
+          await pumpPage(tester);
+          provider.subscribe(below);
+
+          for (final hasDialogBetween in [false, true]) {
+            if (hasDialogBetween) navigator.currentState!.push(dialog());
+            final above = _transparentPage();
+            navigator.currentState!.push(above);
+            await tester.pumpAndSettle();
+            expect(plain.isPaused, isTrue);
+
+            leave(above);
+            await tester.pumpAndSettle();
+            expect(plain.isPaused, isFalse);
+          }
+        });
+      }
+
+      testWidgets('stays paused while another page covers its route',
+          (tester) async {
         await pumpPage(tester);
         provider.subscribe(below);
+        final first = _transparentPage();
+        navigator.currentState!
+          ..push(first)
+          ..push(_transparentPage());
+        await tester.pumpAndSettle();
 
-        for (var i = 0; i < 2; i++) {
-          navigator.currentState!.push(_transparentPage());
-          await tester.pumpAndSettle();
-          expect(plain.isPaused, isTrue);
+        navigator.currentState!.removeRoute(first);
+        await tester.pumpAndSettle();
+        expect(plain.isPaused, isTrue);
+      });
 
-          navigator.currentState!.pop();
-          await tester.pumpAndSettle();
-          expect(plain.isPaused, isFalse);
-        }
+      testWidgets('pauses at once when its route is already covered',
+          (tester) async {
+        await pumpPage(tester);
+        navigator.currentState!.push(_transparentPage());
+        await tester.pumpAndSettle();
+
+        provider.subscribe(below);
+        await tester.idle();
+        expect(plain.isPaused, isTrue);
+
+        navigator.currentState!.pop();
+        await tester.pumpAndSettle();
+        expect(plain.isPaused, isFalse);
+      });
+
+      testWidgets('hears nothing more once it is unsubscribed', (tester) async {
+        await pumpPage(tester);
+        // It never subscribed to this observer.
+        provider
+          ..subscribe(below)
+          ..unsubscribe(RouteObserver<PageRoute>());
+
+        navigator.currentState!.push(_transparentPage());
+        await tester.pumpAndSettle();
+        expect(plain.isPaused, isFalse);
       });
 
       testWidgets('ignores the route it was subscribed to before',
@@ -869,7 +967,7 @@ void main() {
       testWidgets('follows its first route again after a visit to another',
           (tester) async {
         await pumpPage(tester);
-        final above = _transparentPage() as PageRoute<void>;
+        final above = _transparentPage();
         navigator.currentState!.push(above);
         await tester.pumpAndSettle();
         provider
@@ -883,6 +981,74 @@ void main() {
         await tester.pumpAndSettle();
         expect(plain.isPaused, isTrue);
       });
+    });
+
+    testWidgets('follows the order of Navigator.pages', (tester) async {
+      Future<void> show(List<String> names) async {
+        await tester.pumpWidget(MaterialApp(
+          home: Navigator(
+            key: navigator,
+            observers: [ViewModel.routeObserver],
+            pages: names.map(_HostPage.new).toList(),
+            onDidRemovePage: (_) {},
+          ),
+        ));
+        await tester.pumpAndSettle();
+        expect(
+          {
+            for (final name in names)
+              name: tester
+                  .state<_RoutePausedHostState>(find.byKey(ValueKey(name)))
+                  .isPaused,
+          },
+          {for (final name in names) name: name != names.last},
+        );
+      }
+
+      await show(['a']);
+      // Flutter reports the lower pages before it gives them their Navigator.
+      await show(['b', 'c', 'd']);
+      await show(['d', 'b', 'c']);
+      // The dialog belongs to the page on which it was opened.
+      navigator.currentState!.push(dialog());
+      await show(['d', 'b', 'c']);
+      await show(['c', 'd', 'b']);
+      await show(['d', 'b', 'c']);
+    });
+
+    testWidgets('forgets a page that never entered', (tester) async {
+      Widget pages(List<String> names) => MaterialApp(
+            home: Navigator(
+              key: navigator,
+              observers: [ViewModel.routeObserver],
+              pages: names.map(_HostPage.new).toList(),
+              onDidRemovePage: (_) {},
+            ),
+          );
+      await tester.pumpWidget(pages(['a']));
+      await tester.pumpWidget(pages(['a', 'b', 'c']));
+      await tester.pump(const Duration(milliseconds: 1));
+      await tester.pumpWidget(pages(['a']));
+      navigator.currentState!.push(dialog());
+      await tester.pumpAndSettle();
+      await expectLive(tester);
+    });
+
+    testWidgets('follows a new Navigator after the old one is gone',
+        (tester) async {
+      await tester.pumpWidget(app());
+      navigator.currentState!.push(_transparentPage());
+      await tester.pumpAndSettle();
+
+      navigator = GlobalKey();
+      await tester.pumpWidget(app());
+      navigator.currentState!.push(dialog());
+      await tester.pumpAndSettle();
+      await expectLive(tester);
+
+      navigator.currentState!.push(_transparentPage());
+      await tester.pumpAndSettle();
+      await expectPaused(tester);
     });
 
     testWidgets('leaves the route observer with its host', (tester) async {

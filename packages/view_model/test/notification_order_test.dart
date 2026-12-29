@@ -884,6 +884,29 @@ void main() {
     expect(calls, 3);
   });
 
+  test('cancelling twice keeps another registration of the listener', () {
+    final binding = _TestBinding();
+    addTearDown(binding.dispose);
+    final calls = <String>[];
+    void notified() => calls.add('listen');
+    void changed(int previous, int current) => calls.add('listenState');
+    void selected(int previous, int current) => calls.add('listenStateSelect');
+    for (final register in [
+      () => binding.counter.listen(onChanged: notified),
+      () => binding.counter.listenState(onChanged: changed),
+      () => binding.counter
+          .listenStateSelect<int>(selector: (it) => it, onChanged: selected),
+    ]) {
+      final cancel = register();
+      register();
+      cancel();
+      cancel();
+    }
+
+    binding.counter.set(1);
+    expect(calls, ['listenState', 'listenStateSelect', 'listen']);
+  });
+
   test('a listener added as a method tear-off can be removed as one', () {
     final binding = _TestBinding();
     addTearDown(binding.dispose);
@@ -900,10 +923,29 @@ void main() {
     expect(binding.counter.hasListeners, isFalse);
   });
 
+  test('a state listener counts as a listener', () {
+    final binding = _TestBinding();
+    addTearDown(binding.dispose);
+    final removes = [
+      binding.counter.listenState(onChanged: (_, __) {}),
+      binding.counter.listenStateSelect(
+        selector: (state) => state.isEven,
+        onChanged: (_, __) {},
+      ),
+    ];
+
+    removes.first();
+    expect(binding.counter.hasListeners, isTrue);
+    removes.last();
+    expect(binding.counter.hasListeners, isFalse);
+  });
+
   test('a disposed ViewModel releases its listeners', () {
     final binding = _TestBinding();
     addTearDown(binding.dispose);
-    final counter = binding.counter..addListener(() {});
+    final counter = binding.counter
+      ..addListener(() {})
+      ..listenState(onChanged: (_, __) {});
     expect(counter.hasListeners, isTrue);
 
     binding.dispose();

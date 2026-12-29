@@ -81,7 +81,7 @@ abstract class _ViewModelFix extends ResolvedCorrectionProducer {
   }
 
   /// The instance field that the reported spec initializes, if that field can
-  /// become static.
+  /// become static. Another library could read a public field from an object.
   FieldDeclaration? get staticField {
     final (spec, variable) = reportedExpression ?? (null, null);
     final type = spec?.staticType;
@@ -99,11 +99,22 @@ abstract class _ViewModelFix extends ResolvedCorrectionProducer {
     }
     final field = variable.declaredFragment?.element;
     return field is FieldElement &&
+            field.isPrivate &&
             _isMovable(spec, allowStaticMembers: true) &&
             !_mentionsTypeParameter(type) &&
             !_isInstanceMember(field, libraryResult)
         ? declaration
         : null;
+  }
+
+  /// The place of the reported node. Its locals are all that the top-level
+  /// declaration around it declares inside, even where they do not reach it.
+  _Place get reportedPlace {
+    final locals = <Element>{};
+    node
+        .thisOrAncestorMatching((it) => it.parent is CompilationUnit)
+        ?.visitChildren(_DeclaredInside(locals));
+    return (library: libraryResult.element, locals: locals);
   }
 }
 
@@ -126,7 +137,8 @@ class _ConvertToGetter extends _ViewModelFix {
     if (initializer == null ||
         variable is! VariableDeclaration ||
         variable.initializer != initializer ||
-        !_isRepeatable(initializer)) {
+        !_isRepeatable(initializer) ||
+        _usesParameter(initializer)) {
       return;
     }
     final list = variable.parent;
@@ -145,6 +157,7 @@ class _ConvertToGetter extends _ViewModelFix {
         return;
       }
       isStatic = declaration.isStatic;
+      if (!isStatic && _isPromoted(variable.name.lexeme, libraryResult)) return;
     } else if (declaration is TopLevelVariableDeclaration) {
       if (declaration.externalKeyword != null) return;
       isStatic = false;
@@ -155,24 +168,29 @@ class _ConvertToGetter extends _ViewModelFix {
     final type = variable.declaredFragment?.element.type;
     if (annotation == null &&
         (type == null ||
-            !_isVm(type) ||
-            !_isNameable(type, libraryResult.element))) {
+            !_holdsVm(type) ||
+            // An error in the spec, such as a part file that is not generated
+            // yet, can leave its type unresolved or reduce it to `ViewModel`.
+            _isUnresolved(type) ||
+            type is InterfaceType && _isType(type.element, 'ViewModel') ||
+            !_isNameable(type, reportedPlace))) {
       return;
     }
-    final annotated = declaration as AnnotatedNode;
-    final start = annotated.firstTokenAfterCommentAndMetadata.offset;
-    final value = utils.getNodeText(initializer);
+    final start =
+        (declaration as AnnotatedNode).firstTokenAfterCommentAndMetadata.offset;
+    // The value stays as it is, with a comment that can precede it.
+    final equals = variable.equals!.end;
     await builder.addDartFileEdit(file, (builder) {
-      builder.addReplacement(range.startOffsetEndOffset(start, annotated.end), (
+      builder.addReplacement(range.startOffsetEndOffset(start, equals), (
         builder,
       ) {
         if (isStatic) builder.write('static ');
         if (annotation != null) {
           builder.write(utils.getNodeText(annotation));
         } else {
-          builder.writeType(type);
+          _writeType(builder, type!);
         }
-        builder.write(' get ${variable.name.lexeme} => $value;');
+        builder.write(' get ${variable.name.lexeme} =>');
       });
     });
   }
@@ -220,7 +238,9 @@ class _AddSpecKey extends _ViewModelFix {
     for (final unit in libraryResult.units) {
       unit.unit.accept(used);
     }
-    final name = "'${_freeName(_specKeyName(spec), used.names.contains)}'";
+    final free = _freeName(_specKeyName(spec), used.names.contains);
+    // A plain `$` would start an interpolation.
+    final name = "'${free.replaceAll(r'$', r'\$')}'";
     final parameters = [
       for (var i = 1; i <= arity; i++) arity == 1 ? 'arg' : 'arg$i',
     ];
@@ -228,21 +248,29 @@ class _AddSpecKey extends _ViewModelFix {
         ? name
         : '(${parameters.join(', ')}) => (${[name, ...parameters].join(', ')})';
     final existing = _argument(arguments, 'key');
-    // Keep one argument per line when the call is laid out that way.
-    final content = unitResult.content;
-    final lineStart = content.lastIndexOf('\n', aliveArgument.offset - 1) + 1;
-    final indent = content.substring(lineStart, aliveArgument.offset);
+    // Keep one argument per line when the call is laid out that way, and the
+    // comments above `aliveForever` with it.
+    final offset =
+        _commentsBefore(aliveArgument.beginToken)
+            .where((it) => _lineBefore(it.offset).trim().isEmpty)
+            .firstOrNull
+            ?.offset ??
+        aliveArgument.offset;
+    final indent = _lineBefore(offset);
     final separator = indent.trim().isEmpty ? ',$defaultEol$indent' : ', ';
     await builder.addDartFileEdit(file, (builder) {
       if (existing != null) {
         builder.addSimpleReplacement(range.node(existing), _key);
       } else {
-        builder.addSimpleInsertion(
-          aliveArgument.offset,
-          'key: $_key$separator',
-        );
+        builder.addSimpleInsertion(offset, 'key: $_key$separator');
       }
     });
+  }
+
+  /// The text between the start of its line and [offset].
+  String _lineBefore(int offset) {
+    final content = unitResult.content;
+    return content.substring(content.lastIndexOf('\n', offset - 1) + 1, offset);
   }
 
   /// Argument count of a parameterized spec, or 0 for a plain spec.
@@ -378,15 +406,22 @@ class _ExtractSpec extends _ViewModelFix {
       MethodInvocation() => spec.typeArguments == null,
       _ => false,
     };
-    if (typed && !_isNameable(type, libraryResult.element)) return;
+    final place = (library: libraryResult.element, locals: const <Element>{});
+    if (typed && !_isNameable(type, place)) return;
     _name = _uniqueName(_baseName(spec));
     final value = utils.getNodeText(spec);
+    // Comments behind the member, such as an ignore comment, stay there.
+    int lineOf(int offset) =>
+        unitResult.lineInfo.getLocation(offset).lineNumber;
+    final end = _commentsBefore(member.endToken.next)
+        .where((it) => lineOf(it.offset) == lineOf(member.end))
+        .fold(member.end, (_, it) => it.end);
     await builder.addDartFileEdit(file, (builder) {
       builder.addSimpleReplacement(range.node(spec), _name);
-      builder.addInsertion(member.end, (builder) {
+      builder.addInsertion(end, (builder) {
         builder.write('$defaultEol${defaultEol}final ');
         if (typed) {
-          builder.writeType(type);
+          _writeType(builder, type);
           builder.write(' ');
         }
         builder.write('$_name = $value;');
@@ -475,23 +510,73 @@ class _WriteSpecType extends _ViewModelFix {
     final types = spec == null ? const <DartType>{} : _declaredTypes(spec);
     if (types.length != 1) return;
     final type = types.single;
-    if (!_isNameable(type, libraryResult.element)) return;
+    if (!_isNameable(type, reportedPlace)) return;
     _type = type.getDisplayString();
     await builder.addDartFileEdit(file, (builder) {
       if (written != null) {
         builder.addReplacement(
           range.node(written.arguments.first),
-          (builder) => builder.writeType(type),
+          (builder) => _writeType(builder, type),
         );
         return;
       }
       builder.addInsertion(name.end, (builder) {
         builder.write('<');
-        builder.writeType(type);
+        _writeType(builder, type);
         builder.write('>');
       });
     });
   }
+}
+
+/// The comments between [token] and the token before it.
+Iterable<Token> _commentsBefore(Token? token) sync* {
+  for (
+    Token? comment = token?.precedingComments;
+    comment != null;
+    comment = comment.next
+  ) {
+    yield comment;
+  }
+}
+
+/// Whether [library] reads a field called [name] as a promoted type. Dart
+/// promotes no getter, and no field that shares its name with one.
+bool _isPromoted(String name, ResolvedLibraryResult library) {
+  final reads = _PromotedReads(name);
+  for (final unit in library.units) {
+    unit.unit.accept(reads);
+  }
+  return reads.found;
+}
+
+class _PromotedReads extends RecursiveAstVisitor<void> {
+  final String name;
+  bool found = false;
+
+  _PromotedReads(this.name);
+
+  @override
+  void visitSimpleIdentifier(SimpleIdentifier node) {
+    final getter = node.element;
+    if (node.name == name &&
+        getter is GetterElement &&
+        node.staticType != getter.returnType) {
+      found = true;
+    }
+  }
+}
+
+/// Whether [expression] uses a parameter of a primary constructor that a getter
+/// cannot read. A field with the same name and type can take its place.
+bool _usesParameter(Expression expression) {
+  final used = <Element>{};
+  expression.accept(_Locals(used));
+  return used.any(
+    (it) =>
+        !_declares(expression, it) &&
+        (it is! FieldFormalParameterElement || it.field?.type != it.type),
+  );
 }
 
 /// Whether [expression] finds the same instance when it is evaluated again.
@@ -578,7 +663,7 @@ class _Captures extends RecursiveAstVisitor<void> {
 
   static bool of(Expression expression, {bool allowStaticMembers = false}) {
     final inner = <Element>{};
-    expression.accept(_Declared(inner));
+    expression.accept(_DeclaredInside(inner));
     final visitor = _Captures(inner, allowStaticMembers: allowStaticMembers);
     expression.accept(visitor);
     return visitor.found;
@@ -684,24 +769,52 @@ class _InstanceUses extends RecursiveAstVisitor<void> {
   }
 }
 
-/// Whether `writeType` names [type] correctly at the top level of [library].
+/// Where a fix writes a type: the top level of [library], or a declaration in
+/// it that declares [locals]. They can hide a name from outside.
+typedef _Place = ({LibraryElement library, Set<Element> locals});
+
+/// Collects what the nodes that it visits declare.
+class _DeclaredInside extends GeneralizingAstVisitor<void> {
+  final Set<Element> elements;
+  _DeclaredInside(this.elements);
+
+  @override
+  void visitNode(AstNode node) {
+    if (node is FragmentDeclaringNode) {
+      if (node.declaredFragment?.element case final element?) {
+        elements.add(element);
+      }
+    }
+    super.visitNode(node);
+  }
+}
+
+/// Writes [type] where all its type parameters are in scope. By default,
+/// `writeType` looks for them only in a class and in the outermost function,
+/// and writes the bound of any other, such as one of a mixin.
+void _writeType(DartEditBuilder builder, DartType type) => builder.writeType(
+  type,
+  typeParametersInScope: [
+    for (final it in _typesIn(type).whereType<TypeParameterType>()) it.element,
+  ],
+);
+
+/// Whether [_writeType] names [type] correctly at [place].
 ///
-/// This follows its steps. It leaves out a parameter of type `dynamic`. It also
-/// writes `dynamic` for a type argument that looks like a type in [written],
-/// which it takes for the start of a recursion.
+/// This follows the steps of `writeType`. That leaves out a parameter of type
+/// `dynamic`. It also writes `dynamic` for a type argument that looks like a
+/// type in [written], which it takes for the start of a recursion.
 bool _isNameable(
   DartType type,
-  LibraryElement library, {
+  _Place place, {
   Set<DartType>? written,
   bool isParameter = false,
 }) {
   if (type is DynamicType) return !isParameter;
   final types = (written ?? {})..add(type);
   final (element, arguments) = switch (type) {
-    DartType(:final alias?) when alias.element.isAccessibleIn(library) => (
-      alias.element,
-      alias.typeArguments,
-    ),
+    DartType(:final alias?) when alias.element.isAccessibleIn(place.library) =>
+      (alias.element, alias.typeArguments),
     InterfaceType(:final element, :final typeArguments) => (
       element,
       typeArguments,
@@ -709,7 +822,7 @@ bool _isNameable(
     _ => (null, const <DartType>[]),
   };
   if (element != null) {
-    return _isUsable(element, library) &&
+    return _isUsable(element, place) &&
         arguments.every(
           (it) =>
               !types.any(
@@ -717,23 +830,26 @@ bool _isNameable(
                     other == it ||
                     other is InterfaceType && _looksLike(other, it),
               ) &&
-              _isNameable(it, library, written: {...types}),
+              _isNameable(it, place, written: {...types}),
         );
   }
   bool shared(DartType part) =>
-      _isNameable(part, library, written: types, isParameter: isParameter);
+      _isNameable(part, place, written: types, isParameter: isParameter);
   return switch (type) {
     FunctionType(:final returnType) =>
       (returnType is DynamicType || shared(returnType)) &&
           type.formalParameters.every(
-            (it) => _isNameable(it.type, library, isParameter: true),
+            (it) => _isNameable(it.type, place, isParameter: true),
           ) &&
           type.typeParameters.every(
-            (it) => it.bound == null || _isNameable(it.bound!, library),
+            (it) => it.bound == null || _isNameable(it.bound!, place),
           ),
     RecordType(:final positionalFields, :final namedFields) =>
       positionalFields.every((it) => shared(it.type)) &&
           namedFields.every((it) => shared(it.type)),
+    TypeParameterType(:final element) => !place.locals.any(
+      (it) => it != element && it.name == element.name,
+    ),
     _ => true,
   };
 }
@@ -748,9 +864,10 @@ bool _looksLike(DartType a, DartType b) =>
           (it) => _looksLike(it.$2, b.typeArguments[it.$1]),
         ));
 
-/// Whether the name of [element] means [element] at the top level of [library],
-/// where `writeType` adds an import if no other provides it.
-bool _isUsable(Element element, LibraryElement library) {
+/// Whether the name of [element] means [element] at [place], where `writeType`
+/// adds an import if no other provides it.
+bool _isUsable(Element element, _Place place) {
+  final (:library, :locals) = place;
   final name = element.name;
   final source = element.library;
   // A private type would become a supertype.
@@ -762,6 +879,9 @@ bool _isUsable(Element element, LibraryElement library) {
       .where((it) => it.namespace.definedNames2[name] == element)
       .firstOrNull
       ?.prefix;
+  // Only the first name of `prefix.Type` is looked up at the place itself.
+  final first = prefix?.element.name ?? name;
+  if (locals.any((it) => it.name == first)) return false;
   final scope = prefix?.element.scope ?? unit.scope;
   final found = scope.lookup(name).getter;
   if (found != null) return found == element && !(prefix?.isDeferred ?? false);

@@ -11,6 +11,7 @@ import 'package:analyzer/dart/element/element.dart';
 import 'package:analyzer/dart/element/type.dart';
 import 'package:analyzer/error/error.dart';
 import 'package:analyzer_plugin/utilities/change_builder/change_builder_core.dart';
+import 'package:analyzer_plugin/utilities/change_builder/change_builder_dart.dart';
 import 'package:analyzer_plugin/utilities/fixes/fixes.dart';
 import 'package:analyzer_plugin/utilities/range_factory.dart';
 
@@ -185,6 +186,7 @@ class ViewModelRule extends MultiAnalysisRule {
     registry.addMethodInvocation(this, visitor);
     if (kind == ViewModelRuleKind.instanceHandoff) {
       registry.addConstructorDeclaration(this, visitor);
+      registry.addPrimaryConstructorDeclaration(this, visitor);
     }
     if (kind == ViewModelRuleKind.specTypeMismatch) {
       registry.addArgumentList(this, visitor);
@@ -235,6 +237,15 @@ const _listenMethods = {
   'listenViewModelStateSelect',
 };
 
+/// Calls that replace a stable spec by the one they are given.
+const _overrideMethods = {'setProxy', 'overrideWith', 'runWithOverride'};
+
+/// Widgets that rebuild only for the values they select.
+const _selectorWidgets = {
+  'StateViewModelValueWatcher',
+  'StateViewModelSelector',
+};
+
 const _specClasses = {
   'ViewModelSpec',
   'ViewModelProvider',
@@ -260,6 +271,17 @@ bool _hasType(DartType? type, String name) =>
 
 bool _isVm(DartType? type) => _hasType(type, 'ViewModel');
 
+/// Whether a value of [type] is a ViewModel. In a generic base class, such as
+/// one for pages, [type] can be a type parameter.
+bool _holdsVm(DartType? type) {
+  // In code that is being written, bounds can form a cycle.
+  final seen = <Element>{};
+  while (type is TypeParameterType && seen.add(type.element)) {
+    type = type.bound;
+  }
+  return _isVm(type);
+}
+
 bool _calls(MethodInvocation node, Set<String> names) =>
     names.contains(node.methodName.name) && _inPackage(node.methodName.element);
 
@@ -272,6 +294,26 @@ Expression _unwrap(Expression expression) =>
     expression is ParenthesizedExpression
     ? _unwrap(expression.expression)
     : expression;
+
+/// Whether [node] has the value of its [child], as `a ?? b` has that of `b`.
+bool _passesOn(AstNode? node, AstNode child) => switch (node) {
+  ParenthesizedExpression() || AsExpression() || SwitchExpressionCase() => true,
+  ConditionalExpression(:final condition) => condition != child,
+  SwitchExpression(:final expression) => expression != child,
+  CascadeExpression(:final target) => target == child,
+  BinaryExpression(:final operator) =>
+    operator.type == TokenType.QUESTION_QUESTION,
+  PostfixExpression(:final operator) => operator.type == TokenType.BANG,
+  _ => false,
+};
+
+/// The outermost expression that has the value of [node].
+AstNode _outermost(AstNode node) {
+  while (_passesOn(node.parent, node)) {
+    node = node.parent!;
+  }
+  return node;
+}
 
 Expression? _returned(FunctionBody body) {
   if (body is ExpressionFunctionBody) return body.expression;
@@ -531,7 +573,7 @@ bool _isResolution(MethodInvocation node) =>
 /// A call whose single ViewModel result must not outlive the expression.
 bool _isRetainable(MethodInvocation node) =>
     (_calls(node, _resolveMethods) || _calls(node, _cachedMethods)) &&
-    _isVm(node.staticType);
+    _holdsVm(node.staticType);
 
 bool _ownBinding(MethodInvocation node) {
   final receiver = node.realTarget;
@@ -567,17 +609,25 @@ bool _isRepeated(AstNode node) {
   };
 }
 
+/// Whether nothing takes the result of [node]. A ViewModel's own `listen`
+/// returns the callback that removes the listener.
+bool _isDropped(MethodInvocation node) => switch (_outermost(node).parent) {
+  ExpressionStatement() ||
+  CascadeExpression() ||
+  FunctionBody() ||
+  ReturnStatement() => true,
+  _ => false,
+};
+
 /// Whether a spec or factory construction is the single program-wide
-/// declaration of that spec: the initializer of a top-level variable or static field. Dart
-/// has no generic variables, so a generic function or static method whose
-/// body only returns the spec, as generated for generic ViewModels, is also
-/// accepted. A replacement passed straight to `setProxy` is reached only
-/// through the stable spec it overrides.
+/// declaration of that spec: the initializer of a top-level variable or static
+/// field, or one that the initializer chooses. Dart has no generic variables,
+/// so a generic function or static method whose body only returns the spec, as
+/// generated for generic ViewModels, is also accepted. A replacement passed
+/// straight to one of [_overrideMethods] is reached only through the stable
+/// spec it overrides.
 bool _isStableSpec(Expression node) {
-  AstNode child = node;
-  while (child.parent is ParenthesizedExpression) {
-    child = child.parent!;
-  }
+  final child = _outermost(node);
   final parent = child.parent;
   if (parent is VariableDeclaration && parent.initializer == child) {
     final declaration = parent.parent?.parent;
@@ -586,7 +636,7 @@ bool _isStableSpec(Expression node) {
   }
   if (parent is ArgumentList) {
     final call = parent.parent;
-    return call is MethodInvocation && _calls(call, const {'setProxy'});
+    return call is MethodInvocation && _calls(call, _overrideMethods);
   }
   final body = child.thisOrAncestorOfType<FunctionBody>();
   if (body == null || _returned(body) != child) return false;
@@ -612,9 +662,18 @@ class _Visitor extends SimpleAstVisitor<void> {
   bool get _isFramework => _inPackage(context.libraryElement);
 
   @override
-  void visitConstructorDeclaration(ConstructorDeclaration node) {
+  void visitConstructorDeclaration(ConstructorDeclaration node) =>
+      _checkHandoff(node.parameters);
+
+  @override
+  void visitPrimaryConstructorDeclaration(PrimaryConstructorDeclaration node) {
+    // An extension type is no other owner, as it does not exist at run time.
+    if (node.parent is ClassDeclaration) _checkHandoff(node.formalParameters);
+  }
+
+  void _checkHandoff(FormalParameterList parameters) {
     if (_isFramework) return;
-    for (var parameter in node.parameters.parameters) {
+    for (var parameter in parameters.parameters) {
       // A super parameter is reported where the super constructor declares it.
       if (parameter is SuperFormalParameter) continue;
       if (_isVm(parameter.declaredFragment?.element.type)) {
@@ -634,7 +693,7 @@ class _Visitor extends SimpleAstVisitor<void> {
       case ViewModelRuleKind.selectorWithWatch:
         final viewModel = _argument(node.argumentList, 'viewModel');
         if (viewModel != null &&
-            _constructs(node, 'StateViewModelValueWatcher') &&
+            _selectorWidgets.any((name) => _constructs(node, name)) &&
             _isWatched(viewModel)) {
           rule.report(viewModel);
         }
@@ -676,7 +735,9 @@ class _Visitor extends SimpleAstVisitor<void> {
       case ViewModelRuleKind.dependencyCycle:
         if (_isResolution(node) && _ownBinding(node)) _checkCycle(node);
       case ViewModelRuleKind.listenInBuild:
-        if (_calls(node, _listenMethods) && _isRepeated(node)) {
+        if (_calls(node, _listenMethods) &&
+            _isRepeated(node) &&
+            _isDropped(node)) {
           rule.report(node);
         }
       case ViewModelRuleKind.identityCollision:
@@ -811,7 +872,9 @@ class _Visitor extends SimpleAstVisitor<void> {
 
   /// Reports a spec that [expression] hands on as a supertype, [target].
   void _checkWidened(Expression? expression, DartType? target) {
-    if (target == null) return;
+    // A type parameter is no spec type, and `flatten` does not expect bounds
+    // that form a cycle.
+    if (target == null || target is TypeParameterType) return;
     // An async body or a FutureOr takes the spec itself.
     _checkResolved(expression, _specType(context.typeSystem.flatten(target)));
   }
@@ -891,7 +954,11 @@ class _Visitor extends SimpleAstVisitor<void> {
               parent.target == created &&
               parent.propertyName.name != 'dispose';
     }
-    if (holder == null) return false;
+    // A setter, a map, or a field of another library is a new owner.
+    if (holder is! VariableElement ||
+        holder.library != context.libraryElement) {
+      return false;
+    }
     // A top-level or static binding lives as long as the process, as an
     // app-wide owner does, so it is never expected to be disposed.
     if (holder is TopLevelVariableElement ||
@@ -909,24 +976,24 @@ class _Visitor extends SimpleAstVisitor<void> {
     AstNode? parent = node.parent;
     while (parent != null) {
       if (parent is FunctionExpression) {
-        AstNode? argument = parent.parent;
-        while (argument is ParenthesizedExpression) {
-          argument = argument.parent;
-        }
+        final argument = _outermost(parent).parent;
         if (argument is NamedArgument && argument.name.lexeme == 'builder') {
-          final call = argument.parent?.parent;
-          if (call is Expression && _spec(call) != null) return true;
+          final spec = switch (argument.parent?.parent) {
+            Expression(:final staticType) => staticType,
+            SuperConstructorInvocation(:final element) =>
+              element?.enclosingElement.thisType,
+            _ => null,
+          };
+          if (_specArgument(spec) != null) return true;
         }
       }
       if (parent is MethodDeclaration) {
-        final owner = parent
-            .thisOrAncestorOfType<ClassDeclaration>()
-            ?.declaredFragment
-            ?.element;
+        final owner = parent.declaredFragment?.element.enclosingElement;
         return parent.name.lexeme == 'build' &&
             !parent.isStatic &&
             parent.parameters?.parameters.isEmpty == true &&
-            _hasType(owner?.thisType, 'ViewModelFactory');
+            owner is InterfaceElement &&
+            _hasType(owner.thisType, 'ViewModelFactory');
       }
       if (parent is ConstructorDeclaration) {
         // @GenSpec may select the named factory `spec` as its managed builder.
@@ -947,12 +1014,7 @@ class _Visitor extends SimpleAstVisitor<void> {
   }
 
   bool _stored(MethodInvocation node) {
-    AstNode child = node;
-    while (child.parent is ParenthesizedExpression ||
-        (child.parent is PostfixExpression &&
-            (child.parent as PostfixExpression).operator.lexeme == '!')) {
-      child = child.parent!;
-    }
+    final child = _outermost(node);
     final parent = child.parent;
     if (parent is VariableDeclaration && parent.initializer == child) {
       final declaration = parent.parent?.parent;
@@ -996,42 +1058,61 @@ Element? _written(AssignmentExpression node) {
 
 /// Records whether a binding variable is disposed or handed to a new owner.
 class _BindingUsage extends RecursiveAstVisitor<void> {
-  final Element holder;
+  final VariableElement holder;
   bool disposed = false;
   bool escaped = false;
 
   _BindingUsage(this.holder);
 
   @override
+  void visitPatternField(PatternField node) {
+    // `case Host(:final binding)` gives the binding to a new variable.
+    final element = node.element?.baseElement;
+    if (element is PropertyAccessorElement &&
+        element.variable.baseElement == holder) {
+      escaped = true;
+    }
+    super.visitPatternField(node);
+  }
+
+  @override
   void visitSimpleIdentifier(SimpleIdentifier node) {
     if (_readElement(node) != holder) return;
-    Expression reference = node;
+    AstNode reference = node;
     final access = node.parent;
     if (access is PropertyAccess && access.propertyName == node ||
         access is PrefixedIdentifier && access.identifier == node) {
-      reference = access as Expression;
+      reference = access!;
     }
-    final parent = reference.parent;
-    if (parent is MethodInvocation && parent.target == reference) {
-      if (parent.methodName.name == 'dispose') disposed = true;
-    } else if (parent is PrefixedIdentifier && parent.prefix == reference) {
+    while (_passesOn(reference.parent, reference)) {
+      reference = reference.parent!;
+      if (reference is CascadeExpression &&
+          reference.cascadeSections.any(_isDispose)) {
+        disposed = true;
+      }
+    }
+    switch (reference.parent) {
+      case MethodInvocation(:final target, :final methodName)
+          when target == reference:
+        if (methodName.name == 'dispose') disposed = true;
       // A tear-off such as `addTearDown(binding.dispose)`.
-      if (parent.identifier.name == 'dispose') disposed = true;
-    } else if (parent is PropertyAccess && parent.target == reference) {
-      if (parent.propertyName.name == 'dispose') disposed = true;
-    } else if (parent is CascadeExpression && parent.target == reference) {
-      if (parent.cascadeSections.any(_isDispose)) disposed = true;
-    } else if (parent is ArgumentList ||
-        parent is NamedArgument ||
-        parent is RecordLiteralNamedField ||
-        parent is ReturnStatement ||
-        parent is ExpressionFunctionBody ||
-        parent is VariableDeclaration ||
-        parent is ListLiteral ||
-        parent is SetOrMapLiteral ||
-        parent is MapLiteralEntry ||
-        parent is AssignmentExpression && parent.rightHandSide == reference) {
-      escaped = true;
+      case PrefixedIdentifier(:final identifier):
+        if (identifier.name == 'dispose') disposed = true;
+      case PropertyAccess(:final propertyName):
+        if (propertyName.name == 'dispose') disposed = true;
+      case AssignmentExpression(:final leftHandSide)
+          when leftHandSide == reference:
+      case ConstructorFieldInitializer(:final fieldName)
+          when fieldName == reference:
+      case ExpressionStatement() ||
+          BinaryExpression() ||
+          IsExpression() ||
+          InterpolationExpression() ||
+          CommentReference():
+        break;
+      // Everything else can give the binding to a new owner.
+      default:
+        escaped = true;
     }
   }
 }
@@ -1080,6 +1161,18 @@ class _Values extends RecursiveAstVisitor<void> {
   }
 }
 
+/// A resolution that [_Collisions] compares. Its [function] gives the binding
+/// variable another value at [before] places in front of it and at [after]
+/// places behind it.
+typedef _Site = ({
+  MethodInvocation node,
+  Object spec,
+  bool varies,
+  FunctionBody? function,
+  int before,
+  int after,
+});
+
 /// Unkeyed resolutions that silently reuse another instance in one binding.
 ///
 /// Identity is the resolved type plus key, so within one binding every
@@ -1087,15 +1180,23 @@ class _Values extends RecursiveAstVisitor<void> {
 /// different specs, or one parameterized spec called with different
 /// arguments, therefore collide. A site whose argument reads a variable
 /// declared in an enclosing loop, closure, or method parameter collides
-/// with itself.
+/// with itself, unless every run has a binding of its own.
 class _Collisions {
   final RuleContext context;
   final _keys = _SpecKeys();
+  final _writes = _Writes();
+  final _replacements = <Element, Map<AstNode, List<AstNode>>>{};
   final sites = <MethodInvocation, String>{};
 
   _Collisions(this.context) {
+    for (final unit in context.allUnits) {
+      unit.unit.accept(_writes);
+    }
     final groups =
-        <(Element, InterfaceElement), List<(MethodInvocation, Object, bool)>>{};
+        <
+          (Element, InterfaceElement?, InterfaceElement, FunctionBody?),
+          List<_Site>
+        >{};
     void visit(MethodInvocation node) {
       if (!_calls(node, _resolveMethods)) return;
       final type = node.staticType;
@@ -1111,18 +1212,37 @@ class _Collisions {
         spec = _readElement(factory);
       }
       if (spec == null || !_keys.isUnkeyed(spec)) return;
-      groups.putIfAbsent((scope, type.element), () => []).add((
-        node,
-        (spec, arguments?.toSource()),
-        arguments != null && _varies(arguments),
+      // Classes that inherit one field have a binding each.
+      final owner = scope is FieldElement ? _enclosingType(node) : null;
+      final function = node.thisOrAncestorOfType<FunctionBody>();
+      final places = _replacementsOf(scope)[function] ?? const <AstNode>[];
+      final before = places.where((it) => it.end <= node.offset).length;
+      // Every function can find another binding in a variable that is replaced.
+      final within = _isReplaced(scope) ? function : null;
+      groups.putIfAbsent((scope, owner, type.element, within), () => []).add((
+        node: node,
+        spec: (spec, arguments?.toSource()),
+        varies: arguments != null && _varies(arguments, scope),
+        function: function,
+        before: before,
+        after: places.length - before,
       ));
     }
 
     context.currentUnit?.unit.accept(_Invocations(visit));
-    for (final MapEntry(key: (_, type), value: group) in groups.entries) {
-      final first = group.first.$2;
-      for (final (node, signature, varies) in group) {
-        if (varies || signature != first) sites[node] = type.displayName;
+    for (final MapEntry(key: (_, _, type, _), value: group) in groups.entries) {
+      for (final site in group) {
+        // The first resolution that can go through the same binding. One function
+        // can only find the binding that another one leaves behind.
+        final first = group.firstWhere(
+          (it) => it.function == site.function
+              ? it.before == site.before
+              : it.after == 0 && site.before == 0 ||
+                    it.before == 0 && site.after == 0,
+        );
+        if (site.varies || site.spec != first.spec) {
+          sites[site.node] = type.displayName;
+        }
       }
     }
   }
@@ -1138,35 +1258,75 @@ class _Collisions {
     return element is VariableElement && !_inPackage(element) ? element : null;
   }
 
-  static bool _varies(ArgumentList arguments) {
+  /// Whether every function can find another binding in the variable [scope],
+  /// as every test does in one that `setUp` assigns. How another library uses
+  /// its variables is unknown.
+  bool _isReplaced(Element scope) =>
+      scope is VariableElement &&
+      scope is! FieldElement &&
+      !scope.isFinal &&
+      (scope.library != context.libraryElement ||
+          _replacementsOf(scope).isNotEmpty);
+
+  /// The places that give [variable] another value, for every node around them:
+  /// its assignments, and the names of functions that make one.
+  Map<AstNode, List<AstNode>> _replacementsOf(Element variable) =>
+      _replacements.putIfAbsent(variable, () {
+        final elements = [variable];
+        final seen = {variable};
+        final places = <AstNode, List<AstNode>>{};
+        while (elements.isNotEmpty) {
+          for (final place
+              in _writes.places[elements.removeLast()] ?? const <AstNode>[]) {
+            Element? function;
+            for (AstNode? node = place; node != null; node = node.parent) {
+              places.putIfAbsent(node, () => []).add(place);
+              if (node is FunctionDeclaration || node is MethodDeclaration) {
+                function ??= (node as Declaration).declaredFragment?.element;
+              }
+            }
+            if (function != null && seen.add(function)) elements.add(function);
+          }
+        }
+        return places;
+      });
+
+  /// Whether [arguments] can change while the binding of [scope] stays the
+  /// same.
+  bool _varies(ArgumentList arguments, Element scope) {
     final used = <Element>{};
     arguments.accept(_Locals(used));
     if (used.isEmpty) return false;
+    bool isUsedFrom(AstNode? node) =>
+        node != null && used.any((it) => _declares(node, it));
     for (AstNode? node = arguments.parent; node != null; node = node.parent) {
-      if (node is MethodDeclaration ||
+      if (node is ClassDeclaration || node is CompilationUnit) return false;
+      final isMember =
+          node is MethodDeclaration ||
           node is FunctionDeclaration ||
-          node is ConstructorDeclaration) {
+          node is ConstructorDeclaration;
+      if (!isMember &&
+          node is! ForStatement &&
+          node is! ForElement &&
+          node is! WhileStatement &&
+          node is! DoStatement &&
+          node is! FunctionExpression) {
+        continue;
+      }
+      // Then every run of [node] has a binding of its own.
+      if (_declares(node, scope) || _replacementsOf(scope).containsKey(node)) {
+        return false;
+      }
+      if (isMember || node is FunctionExpression && _isReplaced(scope)) {
         // A `build` context is fixed per owner; other parameters vary by call.
-        final parameters = switch (node) {
+        return isUsedFrom(switch (node) {
           MethodDeclaration() when node.name.lexeme != 'build' =>
             node.parameters,
-          FunctionDeclaration() => node.functionExpression.parameters,
+          FunctionExpression() => node.parameters,
           _ => null,
-        };
-        final declared = <Element>{};
-        parameters?.accept(_Declared(declared));
-        return used.any(declared.contains);
+        });
       }
-      if (node is ClassDeclaration || node is CompilationUnit) return false;
-      if (node is ForStatement ||
-          node is ForElement ||
-          node is WhileStatement ||
-          node is DoStatement ||
-          node is FunctionExpression) {
-        final declared = <Element>{};
-        node.accept(_Declared(declared));
-        if (used.any(declared.contains)) return true;
-      }
+      if (isUsedFrom(node)) return true;
     }
     return false;
   }
@@ -1196,32 +1356,40 @@ class _Locals extends RecursiveAstVisitor<void> {
   }
 }
 
-class _Declared extends RecursiveAstVisitor<void> {
-  final Set<Element> elements;
-  _Declared(this.elements);
+/// Whether [node] declares [element], a local variable or parameter that code
+/// in the same file uses.
+bool _declares(AstNode node, Element element) {
+  if (element is! LocalVariableElement && element is! FormalParameterElement) {
+    return false;
+  }
+  final offset = element.firstFragment.nameOffset;
+  return offset != null && node.offset <= offset && offset < node.end;
+}
+
+/// Collects where variables get another value and where functions are named,
+/// because those can assign them. A `??=` keeps the value that is there.
+class _Writes extends RecursiveAstVisitor<void> {
+  final places = <Element, List<AstNode>>{};
 
   @override
-  void visitVariableDeclaration(VariableDeclaration node) {
-    _add(node.declaredFragment?.element);
-    super.visitVariableDeclaration(node);
+  void visitAssignmentExpression(AssignmentExpression node) {
+    if (node.operator.type == TokenType.EQ) _add(_written(node), node);
+    super.visitAssignmentExpression(node);
   }
 
   @override
-  void visitDeclaredIdentifier(DeclaredIdentifier node) {
-    _add(node.declaredFragment?.element);
-    super.visitDeclaredIdentifier(node);
-  }
+  void visitAssignedVariablePattern(AssignedVariablePattern node) =>
+      _add(node.element, node);
 
   @override
-  void visitFormalParameterList(FormalParameterList node) {
-    for (final parameter in node.parameters) {
-      _add(parameter.declaredFragment?.element);
-    }
-    super.visitFormalParameterList(node);
+  void visitSimpleIdentifier(SimpleIdentifier node) {
+    final element = node.element;
+    if (element is ExecutableElement) _add(element, node);
   }
 
-  void _add(Element? element) {
-    if (element != null) elements.add(element.baseElement);
+  void _add(Element? element, AstNode node) {
+    if (element == null) return;
+    places.putIfAbsent(element.baseElement, () => []).add(node);
   }
 }
 

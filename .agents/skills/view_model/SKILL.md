@@ -553,7 +553,9 @@ See `examples/sharing_example.dart` for the complete example.
 
 10. Code generation (optional)
 - Annotate with `@GenSpec`, add `part '*.vm.dart'`, then run `dart run build_runner build`.
-- Generator creates `xxxViewModelSpec` and supports up to 4 constructor args.
+- Generator creates `xxxSpec` and supports up to 4 constructor args. The name
+  drops the `ViewModel` suffix: `UserViewModel` gives `userSpec`, `CartStore`
+  gives `cartStoreSpec`.
 
 ## Do/Don't checklist
 

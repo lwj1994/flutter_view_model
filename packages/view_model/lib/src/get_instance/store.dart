@@ -215,7 +215,7 @@ class Store<T> implements RecyclableInstanceStore {
       body: () {
         final instance = factory.builder!();
         if (_disposed) {
-          _disposeUntrackedInstance(instance, arg);
+          _disposeInstance(instance, arg);
           throw ViewModelError(
             'Cannot create $T because its Store was disposed while the factory '
             'builder was running (for example by ViewModel.reset()). '
@@ -254,20 +254,6 @@ class Store<T> implements RecyclableInstanceStore {
       rethrow;
     }
     return create;
-  }
-
-  void _disposeUntrackedInstance(T instance, InstanceArg arg) {
-    if (instance is! InstanceLifeCycle) return;
-    try {
-      instance.onDispose(arg);
-    } catch (error, stack) {
-      reportViewModelError(
-        error,
-        stack,
-        ErrorType.dispose,
-        'Untracked $T instance dispose error',
-      );
-    }
   }
 
   /// Force-recycles the handle that currently owns [t].
@@ -548,12 +534,16 @@ class InstanceHandle<T> with ChangeNotifier {
     publish?.call();
   }
 
-  void _finishRecycle() {
+  /// Calls `onUnbind` for [ids], releases the instance and disposes it.
+  void _finishRecycle([List<String> ids = const []]) {
     try {
-      // Forced disposal also delivers releases interrupted by owner
-      // propagation.
-      _flushPendingUnbinds();
+      // One propagation: a hook can notify a binding, whose refresh finds the
+      // replacement only after the Store has removed this generation.
       runInViewModelUpdateTransaction(() {
+        ids.forEach(_notifyUnbind);
+        // Forced disposal also delivers releases interrupted by owner
+        // propagation.
+        _flushPendingUnbinds();
         // The Store listener removes this generation before controllers release
         // owners and invalidate their hosts. Preserve that re-resolution order.
         notifyListeners();
@@ -574,10 +564,7 @@ class InstanceHandle<T> with ChangeNotifier {
     final publish =
         target is ViewModel ? target.refHandler.clearRefs(notify: false) : null;
     _pendingOwnerChange = publish;
-    for (final id in ids) {
-      _notifyUnbind(id);
-    }
-    _finishRecycle();
+    _finishRecycle(ids);
   }
 
   @override
@@ -622,22 +609,6 @@ class InstanceHandle<T> with ChangeNotifier {
     }
   }
 
-  /// Safely calls the instance's disposal method.
-  ///
-  /// This method attempts to call the onDispose lifecycle method if the
-  /// instance implements [InstanceLifeCycle]. Errors are logged but don't
-  /// prevent the disposal process.
-  void _tryCallInstanceDispose(Object? target) {
-    if (target is InstanceLifeCycle) {
-      try {
-        target.onDispose(arg);
-      } catch (e, stack) {
-        reportViewModelError(e, stack, ErrorType.dispose,
-            '${target.runtimeType} onDispose error');
-      }
-    }
-  }
-
   /// Handles instance disposal cleanup.
   ///
   /// This method calls the instance's disposal lifecycle method,
@@ -645,12 +616,34 @@ class InstanceHandle<T> with ChangeNotifier {
   void onDispose() {
     if (_disposed) return;
     _disposed = true;
-    _tryCallInstanceDispose(_instance);
+    _disposeInstance(_instance, arg);
     _instance = null;
     _bindingSources.clear();
     _directBindingSources.clear();
     _pendingUnbinds.clear();
     super.dispose();
+  }
+}
+
+/// Calls `onDispose` if [instance] implements [InstanceLifeCycle].
+///
+/// An error, also a later one of an `async` override, is reported. It prevents
+/// neither the disposal process nor the cleanup of a [ViewModel] itself.
+void _disposeInstance(Object? instance, InstanceArg arg) {
+  if (instance is! InstanceLifeCycle) return;
+  void fail(Object error, StackTrace stack) {
+    reportViewModelError(error, stack, ErrorType.dispose,
+        '${instance.runtimeType} onDispose error');
+    if (instance is ViewModel) ViewModel.finishDispose(instance, arg);
+  }
+
+  try {
+    // Declared `void`, an `async` override still returns its future.
+    final Object? Function(InstanceArg) onDispose = instance.onDispose;
+    final result = onDispose(arg);
+    if (result is Future) result.then<void>((_) {}, onError: fail);
+  } catch (error, stack) {
+    fail(error, stack);
   }
 }
 

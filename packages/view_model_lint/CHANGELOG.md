@@ -1,5 +1,7 @@
 ## Unreleased
 
+Rules that can report more in existing code:
+
 - Add the `view_model_spec_type_mismatch` warning, enabled by default. It reports
   a `read`, `watch`, `listen*`, or `ViewModelBuilder` call that resolves another
   type than its spec declares, usually because the omitted type argument was
@@ -9,30 +11,75 @@
   batch command therefore reminds you to check cached lookups. The rule also
   reports where a spec is handed on as a spec of a supertype, for example as a
   constructor argument, because the calls that resolve it there look consistent.
+- `view_model_cached_instance` also reports a ViewModel whose type is a type
+  parameter, such as `late final VM viewModel` in a base page class with
+  `VM extends ViewModel`, and a resolution inside a cascade, `?:`, `??`, a switch
+  expression, or a cast, such as `late final auth = read(authSpec)..load()`.
+- `view_model_selector_with_watch` also checks `StateViewModelSelector`, and
+  `view_model_instance_handoff` also checks primary constructors.
+- `view_model_identity_collision` also sees a loop variable that a pattern
+  declares, as in `for (final (index, id) in ids.indexed)`.
+
+False positives that are gone:
+
+- `view_model_identity_collision` no longer compares resolutions that go through
+  different bindings: one that `setUp`, a loop, or a function creates for every
+  run, one that the code replaces between two resolutions, for example through a
+  `restart()` function, or a binding field that two classes inherit.
+- `view_model_undisposed_binding` sees a `dispose()` call behind `!`, a cast, or a
+  cascade. It no longer reports a binding that a map, a record, a setter, a
+  pattern, or a field of another library takes over, or
+  `addTearDown(ViewModelBinding().dispose)`.
+- `view_model_temporary_spec` accepts a replacement passed to `overrideWith` or
+  `runWithOverride`, as it did for `setProxy`, and a top-level or static spec that
+  `?:` or a switch expression chooses.
+- `view_model_unmanaged_construction` accepts a builder that `?:` or a switch
+  expression chooses, a builder passed to a subclass of a spec or to a function
+  that returns a spec, and the `build` method of a mixin or an enum that
+  implements `ViewModelFactory`.
+- `view_model_listen_in_build` no longer reports a ViewModel's own `listen` if the
+  callback that it returns is kept, as in `_cancel = item.listen(...)`.
+
+Quick fixes and the batch command:
+
 - The `view_model_temporary_spec` fix that moves an inline spec to a top-level
   variable keeps the type that the call gave the spec, such as `Auth` in
   `Auth get auth => read(ViewModelSpec(builder: AuthImpl.new))`. The variable used
   to take the type of the builder, which is another instance identity.
 - The `view_model_temporary_spec` fixes no longer break or change working code.
-  A field becomes `static` only if its own class is all that uses it and nothing
-  assigns or overrides it. Any other field, for example one that is read as
-  `widget.spec`, keeps a reference to a spec that moves to a top-level variable.
+  A field becomes `static` only if it is private, its own class is all that uses
+  it, and nothing assigns or overrides it. Any other field, for example one that is
+  read as `widget.spec`, keeps a reference to a spec that moves to a top-level
+  variable.
   A spec stays in place if an argument such as `key: Session.userId` can differ
   from call to call, or if its builder uses a member of the enclosing extension
   or only assigns a local variable or a field.
 - Quick fixes write a type only where its name means that type. They no longer
-  confuse classes that share a name, import the `src` libraries of another
-  package or a library that gives another meaning to a name in use, or turn
-  `(int, List<int>)` into `(int, List<dynamic>)`.
+  confuse classes that share a name, or use a name that a type parameter or a
+  member around the code hides. They no longer import the `src` libraries of
+  another package, or a library that gives another meaning to a name in use.
+- Quick fixes no longer change the type they write. A type parameter of a mixin,
+  an extension, or a local function became its bound, and `(int, List<int>)`
+  became `(int, List<dynamic>)`.
+- Quick fixes keep comments where they are: behind a member, between `=` and the
+  value, and above an `aliveForever` argument.
 - The `view_model_alive_forever_key` fix no longer makes specs share an instance
   by accident. Another spec of the same type in the library gets a key of its
   own, and there is no fix for a spec that uses its scope, such as a parameter.
-- The `view_model_cached_instance` fix is no longer offered where every access of
-  the getter could resolve another instance, as with `itemSpec(Object())`.
+  A `$` in the name of a spec is escaped in its key.
+- The `view_model_cached_instance` fix is no longer offered where a getter would
+  not do the same: every access could resolve another instance, as with
+  `itemSpec(Object())`, or the library reads a private field as a promoted type,
+  as after `if (_auth != null)`. It is not offered either where the value reads a
+  primary constructor parameter that is not a field, or while the type of the
+  spec is unresolved, for example before `build_runner` has run.
 - The batch command gives every variable and key that it adds in a library a name
-  of its own, and no longer stops after ten rounds.
-- `view_model_undisposed_binding` no longer reports
-  `addTearDown(ViewModelBinding().dispose)`.
+  of its own, and no longer stops after ten rounds. It also says when
+  `dart analyze` reported nothing at all, because a plugin that is not enabled or
+  cannot be downloaded looks the same.
+
+Documentation:
+
 - Correct the `view_model_instance_handoff` example in RULES.md: separate owners
   share an instance only through a keyed spec.
 

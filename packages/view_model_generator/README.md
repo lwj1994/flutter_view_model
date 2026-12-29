@@ -13,7 +13,7 @@ final counterSpec = ViewModelSpec<CounterViewModel>(
 ```
 
 ```dart
-@GenSpec
+@GenSpec()
 class CounterViewModel extends ViewModel {}
 ```
 
@@ -36,7 +36,7 @@ import 'package:view_model_annotation/view_model_annotation.dart';
 
 part 'my_view_model.vm.dart';
 
-@GenSpec
+@GenSpec()
 class MyViewModel extends ViewModel {
   MyViewModel();
 }
@@ -59,7 +59,7 @@ Required constructor parameters, including required `super` parameters, become
 `arg`, `arg2`, `arg3`, or `arg4`.
 
 ```dart
-@GenSpec
+@GenSpec()
 class UserViewModel extends ViewModel {
   final int userId;
   final Repository repo;
@@ -96,7 +96,9 @@ are rejected at resolution before the builder runs. If the spec has arguments,
 
 ## Key and Tag
 
-Use raw string templates to emit interpolation:
+Use raw string templates to emit interpolation. `${...}` takes any expression
+that uses the constructor parameters, quoted strings included, such as
+`r"${params['id']}"`:
 
 ```dart
 @GenSpec(key: r'${p.id}', tag: r'${p.name}')
@@ -121,7 +123,7 @@ class RepoViewModel extends ViewModel {
 ## Custom Factory
 
 ```dart
-@GenSpec
+@GenSpec()
 class SettingsViewModel extends ViewModel {
   final bool isDark;
 
@@ -135,5 +137,7 @@ class SettingsViewModel extends ViewModel {
 
 ## Notes
 
-
-- Classes without an unnamed constructor or spec factory are skipped
+- A class needs an unnamed constructor or a factory named `spec`; otherwise
+  generation reports an error
+- Parameter types are written as the class declares them, so a type from
+  `import 'repo.dart' as data;` stays `data.Repo`

@@ -261,13 +261,13 @@ void main() {
         tag: (i, s, b, d) => 'tag$i$s$b$d',
       );
 
-      final factory1 = argProvider(1, 'a', true, 1.0);
-      expect(factory1.key(), 'key1atrue1.0');
-      expect(factory1.tag(), 'tag1atrue1.0');
+      final factory1 = argProvider(1, 'a', true, 1.5);
+      expect(factory1.key(), 'key1atrue1.5');
+      expect(factory1.tag(), 'tag1atrue1.5');
 
-      final factory2 = argProvider(2, 'b', false, 2.0);
-      expect(factory2.key(), 'key2bfalse2.0');
-      expect(factory2.tag(), 'tag2bfalse2.0');
+      final factory2 = argProvider(2, 'b', false, 2.5);
+      expect(factory2.key(), 'key2bfalse2.5');
+      expect(factory2.tag(), 'tag2bfalse2.5');
     });
   });
 }

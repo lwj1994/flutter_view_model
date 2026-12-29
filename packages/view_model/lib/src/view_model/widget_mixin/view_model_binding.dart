@@ -28,9 +28,21 @@ class WidgetViewModelBinding with ViewModelBinding {
   /// equivalent rebuild mechanism.
   final Function() refreshWidget;
 
+  /// The class of the State or widget that owns this binding, in debug mode.
+  ///
+  /// The stack that creates the binding often has only frames of Flutter.
+  final String debugOwner;
+
   WidgetViewModelBinding({
     required this.refreshWidget,
+    this.debugOwner = '',
   });
+
+  @override
+  String getName() {
+    final name = super.getName();
+    return name.contains(debugOwner) ? name : '$debugOwner#$name';
+  }
 
   @override
   void onUpdate() {

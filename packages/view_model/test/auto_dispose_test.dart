@@ -120,6 +120,35 @@ void main() {
       expect(visited, [same(vm)]);
     });
 
+    test('performForAllInstances allows an action to change the instances', () {
+      InstanceFactory<TestStatelessViewModel> factory(String key) =>
+          InstanceFactory(
+            builder: () => TestStatelessViewModel(),
+            arg: InstanceArg(key: key),
+          );
+      final first = controller.getInstance(factory: factory('first'));
+      final second = controller.getInstance(factory: factory('second'));
+      // Another owner keeps it, so releasing it here does not dispose it.
+      final otherBinding = ViewModelBinding();
+      addTearDown(otherBinding.dispose);
+      final otherController = AutoDisposeInstanceController(
+        onHandleDisposing: () {},
+        viewModelBinding: otherBinding,
+      )..getInstance(factory: factory('second'));
+      addTearDown(otherController.dispose);
+
+      final visited = <ViewModel>[];
+      controller.performForAllInstances((viewModel) {
+        visited.add(viewModel);
+        controller.unbindInstance(second);
+        controller.getInstance(factory: factory('third'));
+      });
+
+      expect(second.isDisposed, isFalse);
+      expect(visited, [same(first)]);
+      expect(controller.instanceNotifiers, hasLength(2));
+    });
+
     test('performForAllInstances reports action errors', () {
       final previousConfig = ViewModel.config;
       final actionError = StateError('perform action failed');

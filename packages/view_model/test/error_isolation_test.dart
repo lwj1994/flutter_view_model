@@ -27,43 +27,82 @@ class _Host with ViewModelBinding {
   }
 }
 
+/// The hooks of an observer, in the order of a life.
+const _hooks = ['create', 'bind', 'unbind', 'dispose'];
+
 /// Hands out a cancellation that fails.
 class _Stubborn with ViewModel {
   @override
   Function() listen({required VoidCallback onChanged}) => () => throw 'cancel';
 }
 
-/// Records every hook, or throws its name.
-class _Observer extends ViewModelLifecycle {
-  _Observer([this.log]);
-  final List<String>? log;
+enum _Failure { none, beforeSuper, afterSuper }
 
-  void _run(String hook) {
-    if (log case final log?) return log.add(hook);
-    throw hook;
+/// Fails in `onDispose` as [failure] says, and logs its cleanup.
+class _Failing with ViewModel {
+  _Failing(this.failure, this.log) {
+    addDispose(() => log.add('addDispose'));
+  }
+
+  final _Failure failure;
+  final List<String> log;
+
+  _Counter get child => viewModelBinding.read(_childSpec);
+  static final _childSpec = ViewModelSpec(builder: _Counter.new);
+
+  @override
+  void onDispose(InstanceArg arg) {
+    if (failure == _Failure.beforeSuper) throw failure;
+    super.onDispose(arg);
+    if (failure == _Failure.afterSuper) throw failure;
   }
 
   @override
-  void onCreate(ViewModel viewModel, InstanceArg arg) => _run('create');
+  void dispose() {
+    super.dispose();
+    log.add('dispose()');
+  }
+}
+
+/// Fails in the same way, but only after `onDispose` has returned.
+class _FailingLater extends _Failing {
+  _FailingLater(super.failure, super.log);
+
   @override
-  void onBind(ViewModel viewModel, InstanceArg arg, String id) => _run('bind');
+  Future<void> onDispose(InstanceArg arg) async {
+    await null;
+    super.onDispose(arg);
+  }
+}
+
+/// Calls [onHook] with the name of every hook.
+class _Observer extends ViewModelLifecycle {
+  _Observer(this.onHook);
+  final void Function(String hook) onHook;
+
+  @override
+  void onCreate(ViewModel viewModel, InstanceArg arg) => onHook('create');
+  @override
+  void onBind(ViewModel viewModel, InstanceArg arg, String id) =>
+      onHook('bind');
   @override
   void onUnbind(ViewModel viewModel, InstanceArg arg, String id) =>
-      _run('unbind');
+      onHook('unbind');
   @override
-  void onDispose(ViewModel viewModel, InstanceArg arg) => _run('dispose');
+  void onDispose(ViewModel viewModel, InstanceArg arg) => onHook('dispose');
 }
 
 void main() {
   late List<(Object, ErrorType)> errors;
+  void initialize() => ViewModel.initialize(
+        config: ViewModelConfig(
+          onError: (error, _, type) => errors.add((error, type)),
+        ),
+      );
   setUp(() {
     ViewModel.reset();
     errors = [];
-    ViewModel.initialize(
-      config: ViewModelConfig(
-        onError: (error, _, type) => errors.add((error, type)),
-      ),
-    );
+    initialize();
   });
   tearDown(ViewModel.reset);
 
@@ -88,7 +127,7 @@ void main() {
 
   test('a throwing cleanup does not stop the rest of the disposal', () {
     final log = <String>[];
-    addTearDown(ViewModel.addLifecycle(_Observer(log)));
+    ViewModel.addLifecycle(_Observer(log.add));
     final host = ViewModelBinding();
     final viewModel = host.read(
       ViewModelSpec(builder: () => _Counter(disposeError: 'dispose()')),
@@ -106,13 +145,101 @@ void main() {
     expect(log, ['unbind', 'cleanup', 'dispose']);
   });
 
+  for (final MapEntry(key: name, value: create) in {
+    'an onDispose': _Failing.new,
+    'an async onDispose': _FailingLater.new,
+  }.entries) {
+    for (final failure in _Failure.values) {
+      test('a ViewModel cleans up once, $name fails: ${failure.name}',
+          () async {
+        final log = <String>[];
+        final host = ViewModelBinding();
+        final viewModel = host.read(
+          ViewModelSpec(builder: () => create(failure, log)),
+        );
+        final child = viewModel.child;
+        ViewModel.addLifecycle(_Observer(log.add));
+
+        host.dispose();
+        await pumpEventQueue();
+        expect(errors, [
+          if (failure != _Failure.none) (failure, ErrorType.dispose),
+        ]);
+        expect(log, [
+          'unbind', // The host leaves the ViewModel
+          'unbind', // and its child.
+          'addDispose',
+          'unbind', // The ViewModel leaves the child,
+          'dispose', // which has no owner left.
+          'dispose()',
+          'dispose',
+        ]);
+        expect(viewModel.isDisposed, isTrue);
+        expect(child.isDisposed, isTrue);
+      });
+    }
+
+    test('an instance that never got an owner cleans up when $name fails',
+        () async {
+      final log = <String>[];
+      final host = ViewModelBinding();
+      addTearDown(host.dispose);
+      final spec = ViewModelSpec(
+        builder: () {
+          // The Store of the new instance is gone before it is complete.
+          ViewModel.reset();
+          initialize();
+          return create(_Failure.beforeSuper, log);
+        },
+      );
+
+      expect(() => host.read(spec), throwsA(isA<ViewModelError>()));
+      await pumpEventQueue();
+      expect(errors, [(_Failure.beforeSuper, ErrorType.dispose)]);
+      expect(log, ['addDispose', 'dispose()']);
+    });
+  }
+
+  for (final (index, change) in _hooks.indexed) {
+    test('observers can come and go while "$change" is delivered', () {
+      final heard = <String, List<String>>{};
+      Function() observe(String name, [VoidCallback? onChange]) {
+        final hooks = heard[name] = [];
+        return ViewModel.addLifecycle(_Observer((hook) {
+          hooks.add(hook);
+          if (hook == change) onChange?.call();
+        }));
+      }
+
+      late final Function() removeFirst, removeSecond;
+      removeFirst = observe('first', () {
+        removeFirst();
+        removeSecond();
+        observe('late');
+      });
+      removeSecond = observe('second');
+      observe('third');
+
+      ViewModelBinding()
+        ..read(ViewModelSpec(builder: _Counter.new))
+        ..dispose();
+      expect(heard, {
+        'first': _hooks.sublist(0, index + 1),
+        'second': _hooks.sublist(0, index),
+        'third': _hooks,
+        'late': _hooks.sublist(index + 1),
+      });
+      expect(errors, isEmpty);
+    });
+  }
+
   test('a throwing observer does not stop the next one', () {
     final log = <String>[];
-    addTearDown(ViewModel.addLifecycle(_Observer()));
-    addTearDown(ViewModel.addLifecycle(_Observer(log)));
+    ViewModel.addLifecycle(_Observer((hook) => throw hook));
+    ViewModel.addLifecycle(_Observer(log.add));
     final host = ViewModelBinding()..read(ViewModelSpec(builder: _Counter.new));
     host.dispose();
-    expect(log, ['create', 'bind', 'unbind', 'dispose']);
+    expect(log, _hooks);
     expect(errors, [
       ('create', ErrorType.lifecycle),
       ('bind', ErrorType.lifecycle),

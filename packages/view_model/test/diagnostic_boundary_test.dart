@@ -112,6 +112,44 @@ void main() {
     expect(captures, 1);
   });
 
+  final stacks = <String, (String text, String path)>{
+    'the VM': (
+      """
+#0      StackPathLocator.getCurrentObjectPath (package:view_model/src/view_model/util.dart:45:30)
+#1      _rootRun (dart:async/zone.dart:1399:13)
+<asynchronous suspension>
+#2      State.build (package:flutter/src/widgets/framework.dart:5842:11)
+#3      _PageState.build.<anonymous closure> (package:flutter_app/main%20(1).dart:42:7)
+#4      main (file:///app/test/main_test.dart:3:1)
+""",
+      'flutter_app/main%20(1).dart:42 _PageState',
+    ),
+    'the VM without an application': (
+      """
+#0      StackPathLocator.getCurrentObjectPath (package:view_model/src/view_model/util.dart:45:30)
+#1      _invoke (dart:ui/hooks.dart:330:10)
+""",
+      '',
+    ),
+    'a browser': (
+      """
+dart-sdk/lib/_internal/js_dev_runtime/patch/core_patch.dart 749:28  get current
+package:view_model/src/view_model/util.dart 45:30                   getCurrentObjectPath
+package:flutter/src/widgets/framework.dart 5842:11                  build
+package:flutter_app/main.dart 42:7                                  build
+""",
+      'flutter_app/main.dart:42 build',
+    ),
+  };
+  for (final MapEntry(key: name, value: (text, path)) in stacks.entries) {
+    test('stack locations are read from a stack of $name', () {
+      final locator = StackPathLocator(
+        captureTrace: () => StackTrace.fromString(text),
+      );
+      expect(locator.getCurrentObjectPath(), path);
+    });
+  }
+
   test('missing stack locations cache an empty fallback', () {
     var captures = 0;
     final locator = StackPathLocator(captureTrace: () {

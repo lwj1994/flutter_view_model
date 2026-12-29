@@ -658,6 +658,50 @@ void main() {
     });
   }
 
+  final releases = <String, void Function(_Owner owner, _Node vm)>{
+    'unbinds': (owner, vm) => owner.unbind(vm),
+    'recycles': (owner, vm) => owner.recycle(vm),
+  };
+  for (final MapEntry(key: name, value: release) in releases.entries) {
+    for (final watch in [false, true]) {
+      test('a batch fails when a member $name an earlier one, watch=$watch',
+          () {
+        late _Owner joining;
+        // The newest member is the first one of a batch.
+        final last = _Owner(ViewModelSpec(
+            builder: () => _Node('last', events, bound: (_, id) {
+                  if (id == joining.id) {
+                    release(joining, joining.readCached(key: 'first'));
+                  }
+                }),
+            key: 'last',
+            tag: 'batch'));
+        final first = _Owner(ViewModelSpec(
+            builder: () => _Node('first', events), key: 'first', tag: 'batch'));
+        joining = _Owner(ViewModelSpec(
+            builder: () => _Node('existing', events), key: 'existing'));
+        addTearDown(last.dispose);
+        addTearDown(first.dispose);
+        addTearDown(joining.dispose);
+        last.vm;
+        first.vm;
+
+        expect(
+            () => watch
+                ? joining.watchCachesByTag<_Node>('batch')
+                : joining.readCachesByTag<_Node>('batch'),
+            throwsA(isA<ViewModelError>()));
+
+        expect(first.vm.refHandler.owners, [first]);
+        expect(last.vm.refHandler.owners, [last]);
+        joining.updates = 0;
+        first.vm.notifyListeners();
+        last.vm.notifyListeners();
+        expect(joining.updates, 0);
+      });
+    }
+  }
+
   test(
       'recycle in onUnbind is idempotent and refresh resolves a new generation',
       () {
@@ -679,6 +723,33 @@ void main() {
     expect(events.where((event) => event == 'dispose:node'), hasLength(1));
     expect(events.where((event) => event.startsWith('unbind:')), hasLength(1));
     owner.refreshed = null;
+  });
+
+  test('a recycled instance can notify in onUnbind', () {
+    final spec = ViewModelSpec<_Node>(
+        builder: () => _Node('node', events, unbound: (vm, _) {
+              vm.notifyListeners();
+            }),
+        key: 'node');
+    final owners = [_Owner(spec), _Owner(spec)];
+    for (final owner in owners) {
+      addTearDown(owner.dispose);
+      owner.watched;
+      owner.refreshed = () => events.add('refresh:${owner.watched.isDisposed}');
+    }
+    events.clear();
+
+    owners.first.recycle(owners.first.vm);
+
+    // Every host refreshes once, and only after the Store dropped the instance.
+    expect(owners.map((owner) => owner.updates), [1, 1]);
+    expect(events.where((event) => event.startsWith('refresh:')),
+        ['refresh:false', 'refresh:false']);
+    expect(owners.first.vm, same(owners.last.vm));
+    expect(events.where((event) => event == 'dispose:node'), hasLength(1));
+    for (final owner in owners) {
+      owner.refreshed = null;
+    }
   });
 
   test('reentrant child reattachment survives cleanup of the old parent edge',

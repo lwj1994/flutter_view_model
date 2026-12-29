@@ -53,7 +53,7 @@
 /// - **Automatic Lifecycle Management**: ViewModels are automatically created,
 ///   cached, and disposed based on widget lifecycle.
 /// - **Instance Reuse**: Share a single ViewModel instance across multiple
-///   widgets using keys or tags.
+///   widgets using an explicit key.
 /// - **Value-level Rebuilds**: Optimize performance by rebuilding only the
 ///   widgets that depend on specific state values.
 /// - **Stateful ViewModel**: Manage immutable state with `StateViewModel<S>`

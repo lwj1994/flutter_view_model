@@ -269,8 +269,7 @@ abstract interface class ViewModelBindingHost {
 ///
 /// ```dart
 /// class DownloadService with ViewModelBinding {
-///   DownloadViewModel get _downloadVM =>
-///       viewModelBinding.watch(DownloadViewModelSpec());
+///   DownloadViewModel get _downloadVM => viewModelBinding.watch(downloadSpec);
 ///
 ///   @override
 ///   void onUpdate() {
@@ -294,7 +293,7 @@ abstract interface class ViewModelBindingHost {
 /// ```dart
 /// test('Test ViewModel interactions', () {
 ///   final viewModelBinding = ViewModelBinding();
-///   final vm = viewModelBinding.watch(MyViewModelSpec());
+///   final vm = viewModelBinding.watch(counterSpec);
 ///
 ///   expect(vm.count, 0);
 ///   vm.increment();
@@ -479,6 +478,8 @@ mixin class ViewModelBinding implements ViewModelBindingInterface {
     ViewModelFactory<VM> factory,
     Function() Function(VM viewModel) attach,
   ) {
+    // An overridden [viewModelBinding] can outlive this binding.
+    _requireNotDisposed<VM>();
     final viewModel = viewModelBinding.read<VM>(factory);
     final subscription = _BindingSubscription((value) => attach(value as VM))
       ..attachTo(viewModel);
@@ -560,13 +561,11 @@ mixin class ViewModelBinding implements ViewModelBindingInterface {
 
   /// Generates a debug-friendly name for this ViewModel binding.
   ///
-  /// This method creates a unique identifier that includes the file path, line
-  /// number, and class name where the ViewModel is being bound. This
-  /// information is useful for debugging and development tools.
+  /// DevTools shows it, and debug warnings contain it. In debug mode it starts
+  /// with the file, line and class of the code that created the binding, if the
+  /// stack shows them. Outside debug mode it is only the runtime type.
   ///
-  /// Returns an empty string in release mode for performance.
-  ///
-  /// Example output: `lib/pages/counter_page.dart:25  _CounterPageState`
+  /// Example: `my_app/downloads/service.dart:25 main#DownloadService`
   String getName() {
     if (!kDebugMode) return "$runtimeType";
 
@@ -649,8 +648,7 @@ mixin class ViewModelBinding implements ViewModelBindingInterface {
   /// Example:
   /// ```dart
   /// class _MyWidgetState extends State<MyWidget> with ViewModelStateMixin {
-  ///   MyViewModel get _viewModel =>
-  ///       viewModelBinding.watch(MyViewModelSpec());
+  ///   CounterViewModel get _viewModel => viewModelBinding.watch(counterSpec);
   ///
   ///   @override
   ///   Widget build(BuildContext context) {
@@ -720,7 +718,7 @@ mixin class ViewModelBinding implements ViewModelBindingInterface {
   /// Example:
   /// ```dart
   /// void _onButtonPressed() {
-  ///   final vm = viewModelBinding.read(MyViewModelSpec());
+  ///   final vm = viewModelBinding.read(counterSpec);
   ///   vm.performAction(); // This will not trigger a rebuild.
   /// }
   /// ```
@@ -787,6 +785,12 @@ mixin class ViewModelBinding implements ViewModelBindingInterface {
     return _instanceController.getInstancesByTag<VM>(tag);
   }
 
+  void _requireNotDisposed<VM extends ViewModel>() {
+    if (!isDisposed) return;
+    throw ViewModelError("Cannot get $VM: "
+        "ViewModelBinding(${getName()}) is already disposed.");
+  }
+
   VM _getViewModel<VM extends ViewModel>({
     ViewModelFactory<VM>? factory,
     InstanceArg arg = const InstanceArg(),
@@ -796,10 +800,7 @@ mixin class ViewModelBinding implements ViewModelBindingInterface {
     if (kDebugMode) {
       getName();
     }
-    if (isDisposed) {
-      throw ViewModelError("Cannot get $VM: "
-          "ViewModelBinding(${getName()}) is already disposed.");
-    }
+    _requireNotDisposed<VM>();
     if (VM == ViewModel || VM == dynamic) {
       throw ViewModelError("VM must extends ViewModel");
     }
@@ -868,21 +869,25 @@ mixin class ViewModelBinding implements ViewModelBindingInterface {
       res = cached.instance as VM;
     } else {
       final tag = factory.tag();
-      final handle = runWithBinding(
-        () {
-          // The controller performs bind + addRef + handle listener.
-          return _instanceController.getHandle<VM>(
-            factory: InstanceFactory<VM>(
-              arg: InstanceArg(
-                key: key,
-                tag: tag,
-                aliveForever: aliveForever,
+      // One propagation: a constructor can change a ViewModel that a binding
+      // watches, whose refresh may resolve this one and has to find it.
+      final handle = runInViewModelUpdateTransaction(
+        () => runWithBinding(
+          () {
+            // The controller performs bind + addRef + handle listener.
+            return _instanceController.getHandle<VM>(
+              factory: InstanceFactory<VM>(
+                arg: InstanceArg(
+                  key: key,
+                  tag: tag,
+                  aliveForever: aliveForever,
+                ),
+                builder: factory.build,
               ),
-              builder: factory.build,
-            ),
-          );
-        },
-        viewModelBinding,
+            );
+          },
+          viewModelBinding,
+        ),
       );
       res = handle.instance;
       _resolvedHandles[identity] = handle;

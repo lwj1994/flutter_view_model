@@ -4,6 +4,8 @@ import 'package:view_model_annotation/view_model_annotation.dart';
 import 'package:view_model_annotation/view_model_annotation.dart' as vm;
 import 'package:view_model_generator/src/spec_generator.dart';
 
+import 'models.dart' as models show Loader, Repo;
+
 // 1. Test no-args constructor
 @ShouldGenerate(r'''
 final noArgsSpec = ViewModelSpec<NoArgs>(builder: () => NoArgs());
@@ -632,4 +634,97 @@ final commaConstSpec = ViewModelSpec<CommaConst>(
 @GenSpec(key: const {'id': 1, 'page': 2}, tag: const [1, 2])
 class CommaConst {
   CommaConst();
+}
+
+// 34. types from an import with a prefix keep the prefix
+@ShouldGenerate(r'''
+final prefixedTypesSpec =
+    ViewModelSpec.arg2<PrefixedTypes, models.Repo, List<models.Repo?>>(
+      builder: (models.Repo repo, List<models.Repo?> others) =>
+          PrefixedTypes(repo, others: others),
+      key: (models.Repo repo, List<models.Repo?> others) => '${repo.id}',
+    );
+''')
+@GenSpec(key: r'${repo.id}')
+class PrefixedTypes {
+  final models.Repo repo;
+  final List<models.Repo?> others;
+  PrefixedTypes(this.repo, {required this.others});
+}
+
+@ShouldGenerate(r'''
+ViewModelSpecWithArg<PrefixedBoundViewModel<T>, T>
+prefixedBoundSpec<T extends models.Repo>() {
+  return ViewModelSpec.arg<PrefixedBoundViewModel<T>, T>(
+    builder: (T repo) => PrefixedBoundViewModel<T>(repo),
+  );
+}
+''')
+@genSpec
+class PrefixedBoundViewModel<T extends models.Repo> {
+  final T repo;
+  PrefixedBoundViewModel(this.repo);
+}
+
+typedef RepoMap = Map<String, models.Repo>;
+
+@ShouldGenerate(r'''
+final typedefSpec = ViewModelSpec.arg<TypedefViewModel, RepoMap>(
+  builder: (RepoMap repos) => TypedefViewModel(repos),
+);
+''')
+@genSpec
+class TypedefViewModel {
+  final RepoMap repos;
+  TypedefViewModel(this.repos);
+}
+
+// The library cannot name `LoadRepo`, the type that `Loader` declares.
+@ShouldGenerate(r'''
+final repoLoaderSpec =
+    ViewModelSpec.arg<RepoLoaderViewModel, models.Repo Function(String)>(
+      builder: (models.Repo Function(String) load) =>
+          RepoLoaderViewModel(load: load),
+    );
+''')
+@genSpec
+class RepoLoaderViewModel extends models.Loader {
+  RepoLoaderViewModel({required super.load});
+}
+
+// 35. the code of an interpolation is copied as it is
+@ShouldGenerate(r'''
+final quotedInterpolationSpec =
+    ViewModelSpec.arg<QuotedInterpolation, Map<String, String>>(
+      builder: (Map<String, String> params) => QuotedInterpolation(params),
+      key: (Map<String, String> params) => 'user-${params['id']}',
+      tag: (Map<String, String> params) =>
+          'it\'s ${params['a}'] ?? '\'${params.length}}'}!',
+    );
+''')
+@GenSpec(
+    key: r"user-${params['id']}",
+    tag: r"it's ${params['a}'] ?? '\'${params.length}}'}!")
+class QuotedInterpolation {
+  final Map<String, String> params;
+  QuotedInterpolation(this.params);
+}
+
+// 36. a string or a brace inside an interpolation does not end it
+@ShouldGenerate(r"""
+final nestedInterpolationSpec =
+    ViewModelSpec.arg<NestedInterpolation, Map<String, String>>(
+      builder: (Map<String, String> params) => NestedInterpolation(params),
+      key: (Map<String, String> params) =>
+          '${params['a'] ?? '${params['b}']}'}\'s ${{'x': 1}['x']}',
+      tag: (Map<String, String> params) =>
+          '${params[r'\']}\'s ${params['''a'}''']}\'s',
+    );
+""")
+@GenSpec(
+    key: r"${params['a'] ?? '${params['b}']}'}'s ${{'x': 1}['x']}",
+    tag: r"${params[r'\']}'s ${params['''a'}''']}'s")
+class NestedInterpolation {
+  final Map<String, String> params;
+  NestedInterpolation(this.params);
 }

@@ -2,6 +2,7 @@ import 'package:analyzer/dart/element/element.dart';
 import 'package:build/build.dart';
 import 'package:source_gen/source_gen.dart';
 import 'package:view_model_annotation/view_model_annotation.dart';
+import 'package:view_model_generator/src/type_source.dart';
 
 class ViewModelSpecGenerator extends GeneratorForAnnotation<GenSpec> {
   const ViewModelSpecGenerator();
@@ -35,9 +36,9 @@ class ViewModelSpecGenerator extends GeneratorForAnnotation<GenSpec> {
 
     final specName = _specVarName(className);
     final annotationArgs = _readAnnotationArgs(element);
+    final typeSource = TypeSource(element.library);
     final classTypeParams = element.typeParameters.toList();
-    final classTypeParamDecls =
-        _typeParameterDeclarationClause(classTypeParams);
+    final classTypeParamDecls = typeSource.typeParameters(classTypeParams);
     final classTypeParamRefs = _typeParameterReferenceClause(classTypeParams);
     final instantiatedClassName = classTypeParamRefs.isEmpty
         ? className
@@ -206,7 +207,7 @@ class ViewModelSpecGenerator extends GeneratorForAnnotation<GenSpec> {
     final callArgs = <String>[];
 
     for (final p in effectiveParams) {
-      final typeStr = p.type.getDisplayString();
+      final typeStr = typeSource.of(p.type);
       final paramName = p.name ?? '_arg${callArgs.length}';
       parameterTypes.add(typeStr);
       typeArgs.add(typeStr);
@@ -318,15 +319,6 @@ class ViewModelSpecGenerator extends GeneratorForAnnotation<GenSpec> {
     return '$first${name.substring(1)}';
   }
 
-  String _typeParameterDeclarationClause(
-    List<TypeParameterElement> parameters,
-  ) {
-    if (parameters.isEmpty) return '';
-    final formatted =
-        parameters.map(_formatTypeParameterDeclaration).join(', ');
-    return '<$formatted>';
-  }
-
   String _typeParameterReferenceClause(
     List<TypeParameterElement> parameters,
   ) {
@@ -336,15 +328,6 @@ class ViewModelSpecGenerator extends GeneratorForAnnotation<GenSpec> {
         .where((name) => name.isNotEmpty)
         .join(', ');
     return '<$formatted>';
-  }
-
-  String _formatTypeParameterDeclaration(TypeParameterElement parameter) {
-    final name = parameter.name ?? '';
-    final bound = parameter.bound?.getDisplayString();
-    if (bound == null || bound == 'dynamic') {
-      return name;
-    }
-    return '$name extends $bound';
   }
 
   String _argSpecReturnType({
@@ -582,15 +565,18 @@ class ViewModelSpecGenerator extends GeneratorForAnnotation<GenSpec> {
           buffer.write(r'\f');
           break;
         case r'$':
-          if (_shouldInterpolateDollar(
+          if (!_shouldInterpolateDollar(
             s,
             i,
             allowInterpolation: allowInterpolation,
           )) {
-            buffer.write(r'$');
-          } else {
             buffer.write(r'\$');
+            break;
           }
+          // `${...}` holds code, so its quotes and backslashes stay as written.
+          final end = s[i + 1] == '{' ? _interpolationEnd(s, i + 1) : i + 1;
+          buffer.write(s.substring(i, end));
+          i = end - 1;
           break;
         default:
           buffer.write(ch);
@@ -617,6 +603,42 @@ class ViewModelSpecGenerator extends GeneratorForAnnotation<GenSpec> {
       backslashCount++;
     }
     return backslashCount.isEven;
+  }
+
+  /// The index after the brace that closes the one at [start].
+  int _interpolationEnd(String source, int start) {
+    var depth = 0;
+    var i = start;
+    while (i < source.length) {
+      final ch = source[i];
+      if (ch == "'" || ch == '"') {
+        i = _stringEnd(source, i);
+        continue;
+      }
+      i++;
+      if (ch == '{') depth++;
+      if (ch == '}' && --depth == 0) break;
+    }
+    return i;
+  }
+
+  /// The index after the string literal whose first quote is at [start].
+  int _stringEnd(String source, int start) {
+    final quote = source[start];
+    final isRaw = _isRawStringStart(source, start);
+    final delimiter = source.startsWith(quote * 3, start) ? quote * 3 : quote;
+    var i = start + delimiter.length;
+    while (i < source.length) {
+      if (source.startsWith(delimiter, i)) return i + delimiter.length;
+      if (!isRaw && source[i] == r'\') {
+        i += 2;
+      } else if (!isRaw && source.startsWith(r'${', i)) {
+        i = _interpolationEnd(source, i + 1);
+      } else {
+        i++;
+      }
+    }
+    return source.length;
   }
 
   bool _isIdentifierStart(String ch) {

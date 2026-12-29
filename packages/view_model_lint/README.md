@@ -38,14 +38,14 @@ See [RULES.md](RULES.md) for good and bad examples of every rule.
 | Diagnostic | Meaning and recommended fix |
 | --- | --- |
 | `view_model_dependency_cycle` | A statically visible parent-to-child type cycle. Break the cycle or review whether keys/bindings identify distinct instances. |
-| `view_model_cached_instance` | A VM from `read/watch`, their host extensions, or a single cached query is stored in a field, top-level variable, or field assignment. Use a getter that resolves on every access. |
+| `view_model_cached_instance` | A VM from `read/watch`, their host extensions, or a single cached query is stored in a field, top-level variable, or field assignment, also as part of a cascade, `?:`, or `??`. Use a getter that resolves on every access. |
 | `view_model_alive_forever_key` | Literal `aliveForever: true`, including a simple callback, has no non-null key. Supply an explicit key. |
 | `view_model_unmanaged_construction` | A VM is constructed outside a spec builder, `ViewModelFactory.build`, or an annotated `@GenSpec` factory named `spec`. Resolve a stable spec through a binding. |
 | `view_model_listen_in_build` | `listen`, `listenState`, or `listenStateSelect` runs in `build`, `didUpdateWidget`, `didChangeDependencies`, a binding's `onUpdate`, or a getter. Bindings do not deduplicate listeners, so each run adds one. Register once in `initState` or `onCreate`. |
 | `view_model_instance_handoff` | A constructor parameter has a ViewModel type, so a resolved instance is handed to another owner. Pass a spec, key, or plain data and resolve through the receiver's binding. |
 | `view_model_identity_collision` | One binding resolves the same VM type through two different unkeyed specs, or through one unkeyed parameterized spec with different arguments. Every such resolution returns the first instance. Add a key that identifies each instance. |
 | `view_model_spec_type_mismatch` | A `read`, `watch`, `listen*`, or `ViewModelBuilder` call resolves another type than its spec declares, usually because an omitted type argument was inferred from an interface-typed receiver. The type is part of instance identity, so the call gets a different instance. Write the spec's type at the call, or declare the spec as the interface. The rule also reports where a spec is handed on as a spec of a supertype, for example `Badge(spec: authSpec)` for a `ViewModelFactory<AuthService>` parameter. |
-| `view_model_selector_with_watch` | `StateViewModelValueWatcher` receives a VM resolved by a `watch` variant, so every notification also rebuilds the owner. Resolve it with `read`. |
+| `view_model_selector_with_watch` | `StateViewModelValueWatcher` or `StateViewModelSelector` receives a VM resolved by a `watch` variant, so every notification also rebuilds the owner. Resolve it with `read`. |
 | `view_model_undisposed_binding` | A created `ViewModelBinding` is a temporary or is stored in a local variable or instance field that is never disposed and never handed to another owner. A binding held by a top-level variable or static field is an app-wide owner and is not reported. Call `dispose()`, for example in `tearDown` or `addTearDown`. |
 | `view_model_temporary_spec` | A spec (`ViewModelSpec`, `ViewModelSpec.arg`, `ViewModelProvider`) is constructed anywhere other than the initializer of a top-level variable or static field, for example inline at a `read`/`watch` call, in a local variable or instance field, or in a non-generic function. A temporary spec is rebuilt on every evaluation and cannot be replaced by `setProxy`. Declare it once as a top-level or static final. A custom `ViewModelFactory` resolves by its own `key()` and may be constructed at the call. |
 | `view_model_cached_lookup` (opt-in info) | A cached query such as `readCached`, `maybeWatchCached`, or `readCachesByTag` only finds instances another owner created. Prefer `watch/read(spec)`; keep cached lookup for intentional cross-owner queries. |
@@ -76,11 +76,11 @@ Five diagnostics offer a quick fix from the IDE lightbulb:
 
 | Diagnostic | Fix |
 | --- | --- |
-| `view_model_cached_instance` | Turns a `final` or `late final` field, or a top-level variable, initialized by a resolution into a getter, if every access finds the same instance. |
+| `view_model_cached_instance` | Turns a `final` or `late final` field, or a top-level variable, initialized by a resolution into a getter, if every access finds the same instance. Not offered for a private field that is read as a promoted type, because Dart does not promote getters. |
 | `view_model_alive_forever_key` | Adds a key named after the spec variable, such as `'auth'` for `authSpec` or `(arg) => ('userCache', arg)` for a parameterized spec, or replaces a literal `null` key. The key is unique among the specs of that type in the library. |
 | `view_model_spec_type_mismatch` | Writes the type the spec declares as the type argument of the call. Not offered where a spec is only handed on. |
 | `view_model_selector_with_watch` | Changes a direct `watch` variant passed to the watcher into its `read` counterpart. |
-| `view_model_temporary_spec` | Makes an instance-field spec `static` if only its own class uses it, or moves a spec that does not depend on its place into a private top-level `final` of the same type. |
+| `view_model_temporary_spec` | Makes the spec of a private instance field `static` if only its own class uses it, or moves a spec that does not depend on its place into a private top-level `final` of the same type. |
 
 A fix is offered only where the edit is safe; other occurrences still need a
 manual change.
@@ -128,16 +128,28 @@ replace runtime instance-cycle validation. Unknown key/aliveForever expressions
 are not guessed to be null/true.
 
 `view_model_listen_in_build` checks only the member's own body; listeners
-registered inside a callback or a builder closure are not reported.
+registered inside a callback or a builder closure are not reported. Nor is a
+ViewModel's own `listen` if the callback that it returns is kept, as in
+`_cancel = item.listen(...)`, because the code can then remove the old listener.
 `view_model_identity_collision` compares resolutions within one class through
-its own binding, or through one binding variable. It reads the spec declaration,
-including imported specs, and stays silent when the key is set or unknown. An
-argument varies when it reads a variable declared in an enclosing loop or
-closure, or a parameter of the enclosing method other than `build`. Otherwise
-arguments are compared by source text. It does not compare specs that an
-expression chooses between, such as `read(flag ? a : b)`; give those distinct
-keys. `view_model_selector_with_watch` follows final variables and
-single-expression getters in the current library.
+its own binding or a binding field, or through one binding variable. It reads the
+spec declaration, including imported specs, and stays silent when the key is set
+or unknown. An argument varies when it reads a variable declared in an enclosing
+loop or closure, or a parameter of the enclosing method other than `build`,
+unless each run declares or assigns the binding as well. Otherwise arguments are
+compared by source text.
+
+The rule compares two resolutions only if they can go through the same binding:
+
+- An assignment between them, or a call of a function in the library that makes
+  one, such as `restart()`, separates them.
+- A variable that is assigned again, such as one that `setUp` fills for every
+  test, is compared only within one function. So is a variable of another library
+  that is not `final`, because its assignments are unknown.
+
+The rule does not compare specs that an expression chooses between, such as
+`read(flag ? a : b)`; give those distinct keys. `view_model_selector_with_watch`
+follows final variables and single-expression getters in the current library.
 
 `view_model_spec_type_mismatch` compares the written or inferred type argument
 of a call with the one its spec declares. It says nothing when they match, so
@@ -158,11 +170,13 @@ see:
 `view_model_temporary_spec` also accepts a generic top-level function or static
 method whose body only returns the spec, because Dart has no generic variables;
 this is the form `@GenSpec` generates for generic ViewModels. A replacement
-passed directly to `setProxy` is accepted because it is reached only through the
-stable spec it overrides.
-`view_model_undisposed_binding` treats a binding passed as an argument, returned,
-or assigned elsewhere as handed to a new owner, and searches the whole library
-for `dispose()` or a `dispose` tear-off on the stored variable.
+passed directly to `setProxy`, `overrideWith`, or `runWithOverride` is accepted
+because it is reached only through the stable spec it overrides.
+`view_model_undisposed_binding` searches the whole library for `dispose()` or a
+`dispose` tear-off on the stored variable. It also stays silent where a new owner
+can get the binding: as an argument, a return value, an element of a collection
+or record, or a variable of a pattern, and through an assignment to another
+variable, a setter, or a field of another library.
 
 ## Development
 

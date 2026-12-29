@@ -1,3 +1,14 @@
+## Unreleased
+
+- Copy the code of an interpolation in a `key` or `tag` template as it is.
+  Quoted strings in it, as in `r"user-${params['id']}"`, no longer give a part
+  file that cannot be parsed.
+- Write parameter types and type parameter bounds the way the library names
+  them. A type from an import with a prefix keeps the prefix, so the part file
+  compiles, and a typedef stays a typedef.
+- README: write `@GenSpec()` with parentheses, and say that a class without an
+  unnamed constructor or a `spec` factory reports an error.
+
 ## 1.4.0
 
 - Align the version and exact annotation dependency with `view_model` 1.4.0.

@@ -170,7 +170,8 @@ If a skill file is missing or blocked:
 watch/read/watchCached/readCached
   → ViewModelBinding._getViewModel(listen)
     → 按 key 查找 → _requireExistingViewModel
-    → 有 factory → _createViewModel → AutoDisposeInstanceController.getInstance
+    → 有 factory → _createViewModel → 已直接持有时用 _resolvedHandles 里的 handle
+                                    → 否则 AutoDisposeInstanceController.getHandle
     → 按 tag 回退 → _requireExistingViewModel
     → listen=true 时追加 _addListener（ViewModel listener）
 
@@ -203,7 +204,6 @@ watchCachesByTag/readCachesByTag
   `watchCachesByTag` 与 `readCachesByTag` 的差别只在于前者会额外追加
   `_addListener` 响应 ViewModel 自身的 `notifyListeners()`。
 - 修改 `listen` 传参时必须理解 watch/read 语义差异，不可随意将 `false` 改为 `true`。
-- `InstanceHandle.action` 仅在 `notifyListeners()` 回调期间有值，回调后清空为 `null`；disposed 后回退到 `_lastAction`。
 
 ## Parent → Child 生命周期契约
 
@@ -243,8 +243,11 @@ When publishing, follow `.agents/skills/publish-process/SKILL.md`.
 
 Current expected publish order:
 
-1. `view_model_annotation`
-2. `view_model_generator`
-3. `view_model`
+1. `view_model_lint`, by hand before the release tag is pushed
+2. `view_model_annotation`
+3. `view_model_generator`
+4. `view_model`
+
+Pushing the tag publishes the last three.
 
 Do not publish `view_model_devtools_extension`.

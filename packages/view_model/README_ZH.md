@@ -261,7 +261,7 @@ final sharedCounterSpec = ViewModelSpec<CounterViewModel>(
 - 生命周期钩子为 `onCreate`、`onBind`、`onUnbind`、`onDispose`。同一个 Binding ID 的首个所有权来源触发 `onBind`，最后一个来源移除时触发 `onUnbind`。
 - `aliveForever: true` 显式允许实例在没有外部 Owner 时继续存活，必须配显式 key。这样的 parent 也会保活已解析的 child。单独设置 key 没有这个效果。
 - `recycle(vm)` 对**所有 Owner** 强制销毁当前 generation。后续 getter 解析可以创建新的 generation 与依赖 scope。`ViewModel.reset()` 清空整个运行时，包括被保留的实例。
-- 监听、钩子或清理回调抛出的错误不会中断其余回调。例外是 `onDispose` 在 `super.onDispose(arg)` 之前抛错：该 ViewModel 剩余的清理会被跳过。错误交给 `ViewModelConfig.onError`；没有配置时交给 `FlutterError.reportError`，崩溃上报工具能收到。
+- 监听、钩子或清理回调抛出的错误不会中断其余回调。`onDispose` 的覆写抛错时，只跳过这个覆写剩下的代码，ViewModel 自身的清理照常完成。错误交给 `ViewModelConfig.onError`；没有配置时交给 `FlutterError.reportError`，崩溃上报工具能收到。
 
 这些是生命周期控制入口。日常模块组合只需要 spec 与持有它的 Binding。
 

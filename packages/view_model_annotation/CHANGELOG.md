@@ -1,3 +1,9 @@
+## Unreleased
+
+- Correct the template example in the documentation of `GenSpec`: a `key` or
+  `tag` that interpolates parameters has to be a raw string. The annotation API
+  is unchanged.
+
 ## 1.4.0
 
 - Align the version with `view_model` 1.4.0. The annotation API is unchanged.

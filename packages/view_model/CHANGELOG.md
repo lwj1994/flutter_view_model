@@ -49,20 +49,54 @@ Fixes:
   above it was closing, or on Android until a native dialog that opened on the way
   back was dismissed. The `onResume` hook of a binding now runs at that earlier
   moment too.
-- A widget with a `PageRoutePauseProvider` that is subscribed as its class
-  documentation shows resumes when the route above is removed instead of popped,
-  and when the widget moves to a route that is not covered. It used to stay
-  paused.
+- A `PageRoutePauseProvider` follows every page route above its host, also one that
+  is removed or replaced instead of popped, that has a dialog on top, or that
+  `Navigator.pages` moves. It also follows a host that moves to another route. The
+  host used to stay paused, or to keep updating under a page.
+- A ViewModel can change while `runApp` builds the first tree, for example in the
+  `initState` of a child. A debug build used to throw
+  `setState() or markNeedsBuild() called during build`, and the widgets that watch
+  the ViewModel kept its old state.
 - A ViewModel constructor that throws no longer ends the dependency scope of a
   shared ViewModel that it used. The shared one could not resolve its
   dependencies afterwards.
+- A ViewModel whose constructor or builder threw counts as disposed. Async work
+  that it had started could still resolve dependencies, which nothing released,
+  and register cleanup, which nothing ran.
 - A builder can release the last other instance of its type. Resolving used to
   fail with an error about a disposed Store.
+- A constructor can change a ViewModel that a plain binding watches, and a recycled
+  ViewModel can notify in `onUnbind`. The `onUpdate` of that binding used to run too
+  early. If it resolved the ViewModel in question, that reported a circular
+  construction or a running `recycle`, and the refresh was lost.
+- A closed page no longer stays in memory as an owner of a ViewModel that it did
+  not resolve itself. That happened when the constructor of its own ViewModel was
+  the first to use a dependency of an `aliveForever` ViewModel without owners.
+- `watchCachesByTag` and `readCachesByTag` throw if a lifecycle hook of one result
+  releases another. They used to return an instance that could be disposed.
 - A cached `ViewModelStatelessMixin` widget can leave the tree and return.
+- A ViewModel whose `onDispose` throws before `super.onDispose(arg)` still cleans
+  up, also when the override is `async` and fails later. Its `addDispose`
+  callbacks and `dispose` used to be skipped, and its dependencies stayed alive.
+- A `ViewModelLifecycle` observer can add or remove observers while it is called,
+  for example itself. The observers after it used to miss that event.
+- `listen`, `listenState`, and `listenStateSelect` throw on a disposed binding
+  that overrides `viewModelBinding`, as they do on any other. The callback used to
+  stay registered for as long as the other binding held the ViewModel.
+- Calling a function returned by `listen`, `listenState`, or
+  `ViewModel.addLifecycle` twice no longer removes another registration of the
+  same callback or observer.
+- `hasListeners` is also true for a `StateViewModel` that has only state listeners,
+  such as those of `listenState` and `StateViewModelSelector`.
 - Binding IDs no longer repeat. Bindings whose identity hashes collided shared one
   ownership entry on the ViewModels they held.
 - Notifying thousands of `listenState` and selector listeners no longer searches
   the whole list for each of them.
+- DevTools and debug warnings name a widget host after the class of its State or
+  widget. Most hosts used to be called `WidgetViewModelBinding`.
+- Debug builds no longer parse a whole stack trace to name each binding, which
+  took milliseconds for every widget host. On the web, that name now points to the
+  application instead of the Dart SDK.
 
 Additions:
 

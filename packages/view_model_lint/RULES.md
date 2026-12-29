@@ -109,12 +109,18 @@ suppress the warning with a reason.
 
 The result of `read`, `watch`, their host extensions, or a single cached query
 is stored in a field or top-level variable. After `recycle` or disposal, the
-field still points at the old, disposed generation.
+field still points at the old, disposed generation. The type of the field can also
+be a type parameter, as in `late final VM viewModel` of a base page class with
+`VM extends ViewModel`. The rule also finds a resolution inside a cascade, `?:`,
+`??`, a switch expression, or a cast, as in
+`late final counter = viewModelBinding.read(counterSpec)..increment()`.
 
 Quick fix: a `final` or `late final` field, or a top-level variable, becomes a
 getter. It is not offered where every access could resolve another instance: if
 an argument is a new object, as in `read(itemSpec(Object()))`, or the result of a
-function, store that argument in a field first.
+function, store that argument in a field first. Nor is it offered for a private
+field that the library reads as a promoted type, as after `if (_auth != null)`,
+because Dart does not promote getters.
 
 **Bad**
 
@@ -308,11 +314,17 @@ class BadgeViewModel with ViewModel {
 A listener registered inside a callback, such as `onPressed`, is not reported.
 It still adds a listener each time the callback runs.
 
+The `listen` method of a ViewModel, unlike that of a binding, returns a callback
+that removes the listener. The rule does not report a call that keeps it, as in
+`_cancel = counter.listen(...)`. Run the old callback before you add the next
+listener.
+
 ## `view_model_instance_handoff`
 
 A constructor parameter has a ViewModel type, so a resolved instance moves to
 an owner that never bound it. The receiver can keep a disposed or recycled
-generation alive.
+generation alive. A parameter whose type is a type parameter, such as `T value` in
+`Holder<T extends ViewModel>`, is not reported.
 
 **Bad**
 
@@ -454,7 +466,8 @@ class _CounterPageState extends State<CounterPage>
 ```
 
 Resolving the same unkeyed spec with the same argument in several places is
-fine, because one instance per binding is the intent.
+fine, because one instance per binding is the intent. So is another argument for
+another binding, such as one that `setUp` creates for every test.
 
 ## `view_model_spec_type_mismatch`
 
@@ -602,9 +615,9 @@ class _AuthBadgeState<T extends AuthService> extends State<AuthBadge<T>>
 
 ## `view_model_selector_with_watch`
 
-`StateViewModelValueWatcher` rebuilds only when a selected value changes. If
-its ViewModel comes from `watch`, every notification also rebuilds the whole
-owner, which defeats the selectors.
+`StateViewModelValueWatcher` and `StateViewModelSelector` rebuild only when a
+selected value changes. If their ViewModel comes from `watch`, every notification
+also rebuilds the whole owner, which defeats the selectors.
 
 Quick fix: a direct `watch` call becomes `read`.
 
@@ -708,10 +721,11 @@ class MainTask {
 ```
 
 A binding held by a top-level variable or a static field lives as long as the
-process, like an app-wide owner, and is not reported. A binding passed to
-another object, returned, or assigned elsewhere counts as handed over and is
-not reported either. If a wrapper method such as `close()` calls
-`dispose()` for you, suppress the warning with a reason.
+process, like an app-wide owner, and is not reported. A binding that a new owner
+can get is not reported either: one that is passed on, returned, put in a
+collection, or assigned to another variable, a setter, or a field of another
+library. If a wrapper method such as `close()` calls `dispose()` for you, suppress
+the warning with a reason.
 
 ## `view_model_temporary_spec`
 
@@ -724,14 +738,13 @@ A custom `ViewModelFactory` is not reported. It resolves by its own `key()` and
 often takes per-call constructor arguments, so constructing it at the call is
 the intended usage.
 
-Quick fixes: make an instance-field spec `static`, or move the spec to a private
-top-level `final` of the same type. A field that has to stay an instance member,
-for example because other code reads `widget.spec`, keeps a reference to the
-moved spec. Neither fix is offered where the spec depends on its place: it uses a
-name from its scope, such as a local variable or an instance member, or an
-argument such as `key: Session.userId` can differ from call to call. The fixes
-check only the library of the field, so a read such as `page.spec` in another
-library needs a manual change.
+Quick fixes: make the spec of a private instance field `static`, or move the spec
+to a private top-level `final` of the same type. A field that has to stay an
+instance member keeps a reference to the moved spec. That is every public field,
+which another library could read as `page.spec`, and a private one that is assigned,
+overridden, or read from an object. Neither fix is offered where the spec depends
+on its place: it uses a name from its scope, such as a local variable or an instance
+member, or an argument such as `key: Session.userId` can differ from call to call.
 
 **Bad**
 
@@ -809,8 +822,8 @@ class _CounterPageState extends State<CounterPage>
 }
 
 void overrideForTest() {
-  // A replacement passed straight to setProxy is reached only through
-  // the stable spec it overrides.
+  // A replacement passed straight to setProxy, overrideWith, or runWithOverride
+  // is reached only through the stable spec it overrides.
   counterSpec.setProxy(ViewModelSpec(builder: FakeCounterViewModel.new));
   counterSpec.clearProxy();
 }
