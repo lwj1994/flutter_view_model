@@ -3,10 +3,10 @@
 - The `view_model_cached_instance` fix, in the IDE and in the batch command, is no
   longer offered where the library can use the ViewModel after the binding is
   disposed: in the `dispose()` of a ViewModel or an `addDispose` callback, after
-  `super.dispose()` in a `State`, after an `await` without a check of `isDisposed`
-  or `mounted`, or in a callback that can run later. The field still had its
-  ViewModel there, but the getter threw, and the rest of a `dispose()` did not
-  run. RULES.md says how to change such code by hand.
+  `super.dispose()` in a `State`, after an `await` or a `yield` without a check of
+  `isDisposed` or `mounted`, or in a callback that can run later. The field still
+  had its ViewModel there, but the getter threw, and the rest of a `dispose()` did
+  not run. RULES.md says how to change such code by hand.
 
 ## 1.5.0
 

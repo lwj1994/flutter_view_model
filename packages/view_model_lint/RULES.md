@@ -129,7 +129,8 @@ binding is disposed. The field still has it then, but a getter would throw:
 - in the `dispose()` of a ViewModel, in an `addDispose` callback, or after
   `super.onDispose(arg)`;
 - after `super.dispose()` in a `State`, or after the `dispose()` of a binding;
-- after an `await`, unless the code checks `isDisposed` or `mounted` in between;
+- after an `await` or a `yield`, unless the code checks `isDisposed` or `mounted`
+  in between;
 - in a callback that other code can call later, such as that of a `Timer`, a
   `Future`, or a `Stream`, unless the cleanup cancels it.
 

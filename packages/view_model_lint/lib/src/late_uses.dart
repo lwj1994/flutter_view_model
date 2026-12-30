@@ -29,7 +29,7 @@ bool _isUsedLate(
 
 /// Finds what code can use after a binding is disposed: in the cleanup of a
 /// ViewModel, behind the disposal, and behind a gap in which others can dispose
-/// the binding, such as an `await`.
+/// the binding, such as an `await` or a `yield`.
 ///
 /// Code that is `isDeferred` runs some time after the code around it, but only
 /// while its widget exists.
@@ -74,9 +74,8 @@ class _LateUses extends GeneralizingAstVisitor<void> {
         _addUse(node.readElement, node);
         _addUse(node.writeElement, node);
       case AwaitExpression() ||
-              YieldStatement() ||
-              ForLoop(awaitKeyword: Token())
-          when _function(node)?.isAsynchronous ?? false:
+          YieldStatement() ||
+          ForLoop(awaitKeyword: Token()):
         _addGap(node);
       case MethodInvocation() when _isDisposal(node):
         _disposals.add(node);
@@ -106,7 +105,7 @@ class _LateUses extends GeneralizingAstVisitor<void> {
   /// A function that disposes a binding does so wherever it is called.
   void _addDisposal(AstNode node) {
     _addGap(node);
-    final function = _function(node);
+    final function = node.thisOrAncestorOfType<FunctionBody>();
     if (function != null && _disposing.add(function)) {
       _uses[_owner(function)]?.forEach(_addDisposal);
     }
@@ -123,9 +122,6 @@ class _LateUses extends GeneralizingAstVisitor<void> {
       _ => false,
     };
   }
-
-  static FunctionBody? _function(AstNode node) =>
-      node.thisOrAncestorOfType<FunctionBody>();
 
   /// The function or member that has the [body], unless it is a constructor or
   /// has no name.

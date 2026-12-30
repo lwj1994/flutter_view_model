@@ -1151,6 +1151,7 @@ class Host$ with ViewModel {
   List<Host\$> hosts(Object? value) => [];
   Future<void> run() async { $code }'''),
       _viewModel('Stream<int> run() async* { yield 1; child.stop(); }'),
+      _viewModel('Iterable<int> run() sync* { yield 1; child.stop(); }'),
       _viewModel('''
   bool mounted = true;
   Future<void> run() async {
@@ -1185,7 +1186,6 @@ class Host$ with ViewModel {
       ])
         _run(code),
       _viewModel('Stream<int> run() async* { child.stop(); yield 1; }'),
-      _viewModel('Iterable<int> run() sync* { yield 1; child.stop(); }'),
     ]);
   }
 
