@@ -18,6 +18,7 @@ void main() {
   }
   defineReflectiveSuite(() {
     defineReflectiveTests(CachedTest);
+    defineReflectiveTests(LateUseTest);
     defineReflectiveTests(AliveTest);
     defineReflectiveTests(ConstructionTest);
     defineReflectiveTests(CycleTest);
@@ -50,13 +51,22 @@ Auth create() => Auth();
     );
     newPackage('view_model').addFile('lib/view_model.dart', '''
 abstract interface class ViewModelBindingHost {}
+class InstanceArg {}
 mixin ViewModel implements ViewModelBindingHost {
   ViewModelBinding get viewModelBinding => throw UnimplementedError();
+  bool get isDisposed => false;
+  void addDispose(Function() block) {}
+  Future<void> update(Function() block) async => block();
+  void onDispose(InstanceArg arg) {}
+  void dispose() {}
   void Function() listen({required void Function() onChanged}) => () {};
   static T readCached<T extends ViewModel>({Object? key}) =>
       throw UnimplementedError();
 }
-class ViewModelBinding {
+mixin class ViewModelBinding {
+  ViewModelBinding get viewModelBinding => this;
+  bool get isDisposed => false;
+  bool get isPaused => false;
   T read<T extends ViewModel>(ViewModelFactory<T> spec) => spec.build();
   T watch<T extends ViewModel>(ViewModelFactory<T> spec) => spec.build();
   T readCached<T extends ViewModel>({Object? key, Object? tag}) =>
@@ -90,6 +100,7 @@ extension ViewModelBindingHostExtension on ViewModelBindingHost {
 }
 mixin ViewModelStateMixin implements ViewModelBindingHost {
   late final ViewModelBinding viewModelBinding = ViewModelBinding();
+  void dispose() {}
 }
 abstract class StateViewModel<S> with ViewModel {}
 class StateViewModelValueWatcher<S> {
@@ -848,6 +859,625 @@ final spec = ViewModelSpec(builder: Child.new);
 // ignore: view_model_cached_instance
 final child = ViewModelBinding().read(spec);
 ''');
+}
+
+/// The getter fix for a field that code can use after its binding is disposed.
+/// The field still has its ViewModel there, but a getter would throw.
+@reflectiveTest
+class LateUseTest extends _ViewModelTest {
+  @override
+  String get analysisRule => 'view_model_cached_instance';
+
+  @override
+  bool get addFlutterPackageDep => true;
+
+  /// Expects a fix for the field in each of [sources], or in none of them. The
+  /// `$` in a name keeps it apart from the names in other sources.
+  Future<void> _checkFixes(
+    List<String> sources, {
+    required bool offered,
+  }) async {
+    final hosts = [
+      for (final (index, source) in sources.indexed)
+        source.replaceAll(r'$', '$index'),
+    ];
+    await check('''
+import 'dart:async';
+import 'package:flutter/widgets.dart';
+class Child with ViewModel {
+  void stop() {}
+  void save(Object? value) {}
+  Future<void> load() async {}
+  Child get next => this;
+  List<int> get items => [];
+  Stream<int> get events => throw this;
+}
+extension on Timer { void cancel() {} }
+extension<T> on Iterable<T> { void each(void Function(T) action) {} }
+final spec = ViewModelSpec(builder: Child.new);
+Future<int> fetch([Object? value]) async => 1;
+Future<void> push(Widget page) async {}
+void post(void Function() callback) {}
+void use(Object? value) {}
+${hosts.join('\n')}''');
+    final fixed = await applyFixes(ViewModelRuleKind.cachedInstance, result);
+    expect(fixed, hasLength(sources.length));
+    expect([
+      for (final (index, source) in sources.indexed)
+        if ((fixed[index] != null) != offered) source,
+    ], isEmpty);
+  }
+
+  /// A ViewModel with the field `child`, with [members], and with [rest] after
+  /// it.
+  static String _viewModel(String members, [String rest = '']) =>
+      '''
+class Host\$ with ViewModel {
+  late final child = [[viewModelBinding.read(spec)]];
+  $members
+}
+$rest''';
+
+  /// A State with the field `child`, with [members], and with [rest] after it.
+  static String _state(String members, [String rest = '']) =>
+      '''
+class Page\$ extends State<StatefulWidget> with ViewModelStateMixin {
+  late final child = [[viewModelBinding.watch(spec)]];
+  $members
+${members.contains('build(') ? '' : '  Widget build(BuildContext context) => throw context;'}
+}
+$rest''';
+
+  // A ViewModel releases its dependencies before it calls `dispose()`.
+  Future<void> test_skips_what_the_cleanup_of_a_view_model_uses() {
+    return _checkFixes(offered: false, [
+      _viewModel('void dispose() { child.stop(); super.dispose(); }'),
+      _viewModel('void dispose() { super.dispose(); this.child.stop(); }'),
+      _viewModel('''
+  void onDispose(InstanceArg arg) { super.onDispose(arg); child.stop(); }'''),
+      _viewModel('void run() { addDispose(() => child.stop()); }'),
+      _viewModel('''
+  void stop() => child.stop();
+  void run() { addDispose(stop); }'''),
+    ]);
+  }
+
+  Future<void> test_skips_what_the_cleanup_uses_through_other_code() {
+    return _checkFixes(offered: false, [
+      _viewModel('''
+  void stop() { halt(); }
+  void halt() => child.stop();
+  void dispose() { stop(); super.dispose(); }'''),
+      _viewModel('''
+  Child get alias => child;
+  void dispose() { alias.stop(); super.dispose(); }'''),
+      _viewModel('''
+  set level(int value) { child.save(value); }
+  void dispose() { level = 0; super.dispose(); }'''),
+      _viewModel('''
+  int get level => child.items.length;
+  set level(int value) {}
+  void dispose() { level += 1; super.dispose(); }'''),
+      _viewModel('''
+  late final count = child.items.length;
+  void dispose() { use(count); super.dispose(); }'''),
+      _viewModel('''
+  void dispose() {
+    void stop() => child.stop();
+    stop();
+    super.dispose();
+  }'''),
+      _viewModel(r'''
+  void dispose() {
+    final Host$(:child) = this;
+    child.stop();
+    super.dispose();
+  }'''),
+      _viewModel(r'''
+  static void stop(Host$ host) => host.child.stop();
+  void dispose() { stop(this); super.dispose(); }'''),
+      _viewModel(
+        r'void dispose() { stop$(this); super.dispose(); }',
+        r'void stop$(Host$ host) => host.child.stop();',
+      ),
+      _viewModel(
+        'void dispose() { stop(); super.dispose(); }',
+        r'extension on Host$ { void stop() => child.stop(); }',
+      ),
+      _viewModel(
+        r'void dispose() { Helper$(this).dispose(); super.dispose(); }',
+        r'''
+class Helper$ {
+  Helper$(this.host);
+  final Host$ host;
+  void dispose() { host.child.stop(); }
+}''',
+      ),
+      _viewModel('', r'''
+class Sub$ extends Host$ {
+  void dispose() { child.stop(); super.dispose(); }
+}'''),
+      _viewModel('void stop() => child.stop();', r'''
+class Sub$ extends Host$ {
+  void stop() { super.stop(); }
+  void dispose() { stop(); super.dispose(); }
+}'''),
+      // Through what the class overrides.
+      r'''
+abstract class Base$ with ViewModel {
+  void stop();
+  void dispose() { stop(); super.dispose(); }
+}
+class Host$ extends Base$ {
+  late final child = [[viewModelBinding.read(spec)]];
+  void stop() => child.stop();
+}''',
+      r'''
+abstract class Base$ with ViewModel {
+  Child get child;
+  void dispose() { child.stop(); super.dispose(); }
+}
+class Host$ extends Base$ {
+  late final Child child = [[viewModelBinding.read(spec)]];
+}''',
+    ]);
+  }
+
+  Future<void> test_skips_what_a_part_file_uses_late() async {
+    await check(
+      '''
+part 'part.dart';
+class Child with ViewModel { void stop() {} }
+final spec = ViewModelSpec(builder: Child.new);
+class Host with ViewModel {
+  late final child = [[viewModelBinding.read(spec)]];
+}
+''',
+      part: '''
+class Sub extends Host { void dispose() { child.stop(); super.dispose(); } }
+''',
+    );
+    expect(
+      await applyFixes(
+        ViewModelRuleKind.cachedInstance,
+        await resolveFile(testFile.path),
+      ),
+      [isNull],
+    );
+  }
+
+  Future<void> test_offers_what_a_view_model_uses_before_its_disposal() {
+    return _checkFixes(offered: true, [
+      _viewModel('void stop() => child.stop();'),
+      _viewModel(r'Host$() { child.stop(); }'),
+      _viewModel('''
+  void onDispose(InstanceArg arg) { child.stop(); super.onDispose(arg); }'''),
+      _viewModel('void run() { addDispose(child.stop); }'),
+      _viewModel('''
+  bool get isEmpty => child.items.isEmpty;
+  void run() { if (isEmpty) use(1); }'''),
+      for (final loop in const [
+        'for (final id in [1, 2]) { child.save(id); }',
+        'while (child.items.isEmpty) { child.stop(); }',
+        r'for (final Host$(:child) in [this]) { child.stop(); }',
+      ])
+        _viewModel('void run() { $loop }'),
+      // Another member with the same name.
+      _viewModel('void stop() => child.stop();', r'''
+class Other$ {
+  final child = Object();
+  void stop() {}
+  void dispose() { use(child); stop(); }
+}
+class Unrelated$ with ViewModel {
+  Unrelated$(this.other);
+  final Other$ other;
+  void dispose() { use(other.child); other.stop(); super.dispose(); }
+}'''),
+      // A top-level or static binding lives as long as the app.
+      r'''
+final binding$ = ViewModelBinding();
+class Host$ with ViewModel {
+  static final child = [[binding$.read(spec)]];
+  void dispose() { child.stop(); super.dispose(); }
+}''',
+      r'''
+class App$ { static final binding = ViewModelBinding(); }
+ViewModelSpec<Child> specOf$() => spec;
+class Host$ with ViewModel {
+  final child = [[App$.binding.read(specOf$())]];
+  void dispose() { child.stop(); super.dispose(); }
+}''',
+    ]);
+  }
+
+  static String _run(String code) => _viewModel('''
+  void apply() => child.stop();
+  void check() { if (isDisposed) return; child.stop(); }
+  void save(Object? value) => child.save(value);
+  set level(int value) => child.save(value);
+  Future<void> run(Child it) async { $code }''');
+
+  // The binding can be disposed in the meantime.
+  Future<void> test_skips_what_runs_after_a_wait() {
+    return _checkFixes(offered: false, [
+      for (final code in const [
+        'await fetch(); child.stop();',
+        'use(await fetch()); child.stop();',
+        'use([await fetch(), child.items]);',
+        'await fetch(); apply();',
+        'save(await fetch());',
+        'level = await fetch();',
+        'use(child.items.fold(await fetch(), (_, it) => child.items[it]));',
+        // In a branch.
+        'if (await fetch() > 0) child.stop();',
+        'if (child.items.isEmpty) { await fetch(); } child.stop();',
+        'use(await fetch() > 0 ? child : null);',
+        'switch (await fetch()) { case 1: child.stop(); }',
+        // In a loop.
+        'for (final id in [1, 2]) { child.save(id); await fetch(); }',
+        'for (var i = 0; i < 2; i++) { await fetch(); use(child); }',
+        'while (await fetch() > 0) { child.stop(); }',
+        'while (true) { child.stop(); await fetch(); }',
+        'for (;;) { if (kDebugMode) { await fetch(); break; } } child.stop();',
+        'do { child.stop(); } while (await fetch() > 0);',
+        'await for (final event in child.events) { child.save(event); }',
+        'use([for (final id in [1, 2]) await fetch(child.items[id])]);',
+        // After an error.
+        'try { await fetch(); } catch (_) { child.stop(); }',
+        'try { await fetch(); return; } finally { child.stop(); }',
+        'try { return use(await fetch()); } catch (_) {} child.stop();',
+        'try {} catch (_) { await fetch(); } finally { child.stop(); }',
+        // A check that says nothing about what follows.
+        'if (isDisposed) return; await fetch(); child.stop();',
+        'if (isDisposed) { return; } else { await fetch(); } child.stop();',
+        'if (!isDisposed && await fetch() > 0) child.stop();',
+        'await fetch(); if (isDisposed) use(1); child.stop();',
+        'await fetch(); if (!isDisposed || kDebugMode) child.stop();',
+        'await fetch(); if (child.items.isEmpty || isDisposed) return;',
+        'await fetch(); use((child.items.isEmpty && !isDisposed) && kDebugMode);',
+        'await fetch(); if (viewModelBinding.isPaused) return; child.stop();',
+        'await fetch(); if (it.isDisposed) return; child.stop();',
+        'await fetch(); if (it.next.isDisposed) return; child.stop();',
+      ])
+        _run(code),
+      for (final code in const [
+        r'final Host$(:child) = hosts(await fetch()).first; child.stop();',
+        r'Child it; Host$(child: it) = hosts(await fetch()).first; it.stop();',
+        r'for (final Host$(:child) in hosts(await fetch())) { child.stop(); }',
+        r'hosts(await fetch()).first.child.stop();',
+      ])
+        _viewModel('''
+  List<Host\$> hosts(Object? value) => [];
+  Future<void> run() async { $code }'''),
+      _viewModel('Stream<int> run() async* { yield 1; child.stop(); }'),
+      _viewModel('Iterable<int> run() sync* { yield 1; child.stop(); }'),
+      _viewModel('''
+  bool mounted = true;
+  Future<void> run() async {
+    await fetch();
+    if (mounted) child.stop();
+  }'''),
+    ]);
+  }
+
+  Future<void> test_offers_what_runs_before_a_wait() {
+    return _checkFixes(offered: true, [
+      for (final code in const [
+        'child.stop(); await fetch();',
+        'await child.load();',
+        'await fetch(child);',
+        'child.save(await fetch());',
+        'final child = this.child; await fetch(); child.stop();',
+        'final (value,) = (await fetch(child),); use(value);',
+        'for (final id in child.items) { await fetch(id); }',
+        'await for (final event in child.events) { use(event); }',
+        'use(() async { await fetch(); }); child.stop();',
+        // The wait is in another branch, or leaves the function.
+        'if (child.items.isEmpty) { await fetch(); } else { child.stop(); }',
+        'if (child.items.isEmpty) { await fetch(); return; } child.stop();',
+        'if (child.items.isEmpty) return use(await fetch()); child.stop();',
+        'if (kDebugMode) { await fetch(); throw this; } child.stop();',
+        'switch (1) { case 1: await fetch(); return; } child.stop();',
+        'use(child.items.isEmpty ? await fetch() : child);',
+        'switch (1) { case 1: await fetch(); case _: child.stop(); }',
+        'use(switch (1) { 1 => await fetch(), _ => child });',
+        'try {} on Error { await fetch(); } catch (_) { child.stop(); }',
+      ])
+        _run(code),
+      _viewModel('Stream<int> run() async* { child.stop(); yield 1; }'),
+    ]);
+  }
+
+  Future<void> test_offers_what_a_check_guards_after_a_wait() {
+    return _checkFixes(offered: true, [
+      for (final code in const [
+        'await fetch(); check();',
+        'await fetch(); if (isDisposed) return; child.stop();',
+        'await fetch(); if (isDisposed) { use(1); return; } child.stop();',
+        'await fetch(); if (!this.isDisposed) { child.stop(); }',
+        'await fetch(); if (isDisposed) { use(1); } else { child.stop(); }',
+        'await fetch(); use(isDisposed ? null : child);',
+        'await fetch(); if (!isDisposed && kDebugMode) child.stop();',
+        'await fetch(); if (isDisposed || kDebugMode) return; child.stop();',
+        'await fetch(); if (!(kDebugMode || isDisposed)) child.stop();',
+        'if (await fetch() > 0 && !isDisposed) child.stop();',
+        'if (await fetch() > 0 || isDisposed) return; child.stop();',
+        'use(await fetch() > 0 && !isDisposed && child.items.isEmpty);',
+        'use(await fetch() > 0 || isDisposed || child.items.isEmpty);',
+        'while (!isDisposed) { child.stop(); await fetch(); }',
+        '''
+for (final id in [1, 2]) {
+  await fetch(id);
+  if (isDisposed) break;
+  child.stop();
+}''',
+        '''
+for (final id in [1, 2]) {
+  await fetch(id);
+  if (isDisposed) continue;
+  child.stop();
+}''',
+      ])
+        _run(code),
+    ]);
+  }
+
+  static String _callback(String code) => _viewModel('''
+  void Function()? callback;
+  void stop() => child.stop();
+  void save(Object? value) => child.save(value);
+  void run() { $code }''');
+
+  // Nothing says when a function runs that other code keeps.
+  Future<void> test_skips_a_callback_that_can_run_later() {
+    return _checkFixes(offered: false, [
+      for (final code in const [
+        'fetch().then((it) => child.save(it));',
+        'fetch().then(child.items.isEmpty ? save : use);',
+        'fetch().whenComplete(stop);',
+        'Future(() => child.stop());',
+        'Timer(Duration.zero, () => child.stop());',
+        'Timer.run(() { child.stop(); });',
+        'child.events.listen((it) => child.save(it));',
+        'final it = child.events.listen(save); use(it);',
+        'child.next.listen(onChanged: () => child.stop());',
+        'post(() => child.stop());',
+        'post(this.stop);',
+        'use([() => child.stop()]);',
+        'callback = stop;',
+        // A future cannot be cancelled.
+        'final it = fetch().then(save); addDispose(() => use(it));',
+      ])
+        _callback(code),
+      _viewModel('late final callback = () => child.stop();'),
+      _viewModel('void Function() get callback => () => child.stop();'),
+    ]);
+  }
+
+  Future<void> test_skips_a_callback_of_a_class_that_is_no_widget() {
+    return _checkFixes(offered: false, [
+      for (final host in const [
+        r'class State {} class Host$ extends State',
+        r'class Host$ extends DiagnosticableTree',
+      ])
+        '''
+$host with ViewModel {
+  late final child = [[viewModelBinding.read(spec)]];
+  void run() { post(() => child.stop()); }
+}''',
+    ]);
+  }
+
+  Future<void> test_offers_a_callback_that_runs_in_place() {
+    return _checkFixes(offered: true, [
+      for (final code in const [
+        'child.items.forEach((it) => child.save(it));',
+        'child.items.forEach(save);',
+        'child.items.each(save);',
+        'child.items.map((it) => it).each(this.save);',
+        'final host = this; child.items.forEach(host.save);',
+        'use(List.generate(3, (it) => child.items[it]));',
+        'use({1: child}.putIfAbsent(2, () => child));',
+        'update(() => child.stop());',
+        'child.update(() => child.stop());',
+        'post(child.stop);',
+        'post(() { if (!isDisposed) child.stop(); });',
+        // Its host or its binding stops listening.
+        'listen(onChanged: () => child.stop());',
+        'viewModelBinding.listen(spec, onChanged: () => child.stop());',
+      ])
+        _callback(code),
+    ]);
+  }
+
+  Future<void> test_offers_a_callback_that_the_host_cancels() {
+    return _checkFixes(offered: true, [
+      for (final code in const [
+        'addDispose(child.events.listen((it) => child.save(it)).cancel);',
+        'addDispose(child.next.listen(onChanged: () => child.stop()));',
+        '''
+final timer = Timer(Duration.zero, () => child.stop());
+addDispose(() => timer.cancel());''',
+      ])
+        _callback(code),
+      _viewModel('''
+  StreamSubscription<int>? subscription;
+  void run() { subscription = child.events.listen((it) => child.save(it)); }
+  void dispose() { subscription?.cancel(); super.dispose(); }'''),
+      _viewModel('''
+  late final timer = Timer(Duration.zero, () => child.stop());
+  void onDispose(InstanceArg arg) { timer.cancel(); super.onDispose(arg); }'''),
+      _state('''
+  Timer? timer;
+  void run() { timer = Timer(Duration.zero, () => child.stop()); }
+  void dispose() { timer?.cancel(); super.dispose(); }'''),
+    ]);
+  }
+
+  Future<void> test_skips_what_a_state_can_use_after_its_disposal() {
+    return _checkFixes(offered: false, [
+      _state('void dispose() { super.dispose(); child.stop(); }'),
+      _state('''
+  void stop() => child.stop();
+  void dispose() { super.dispose(); stop(); }'''),
+      // The widget is gone when these run.
+      _state('''
+  void dispose() { post(() => child.stop()); super.dispose(); }'''),
+      _state('''
+  void stop() => child.stop();
+  void later() { post(stop); }
+  void dispose() { later(); super.dispose(); }'''),
+      _state('''
+  void dispose() { Timer.run(() => child.stop()); super.dispose(); }'''),
+      _state('''
+  Timer? timer;
+  /// Starts [timer].
+  void dispose() {
+    timer = Timer(Duration.zero, () => child.stop());
+    super.dispose();
+  }'''),
+      for (final code in const [
+        'await fetch(); child.stop();',
+        'await fetch(); post(() => child.stop());',
+        'await fetch(); if (widget.key == null) return; child.stop();',
+        'await fetch(); if (kDebugMode) child.stop();',
+        'await fetch(); if (isDisposed) return; child.stop();',
+        'fetch().then((it) { child.save(it); });',
+        'Timer.run(() => child.stop());',
+        'child.addDispose(() => child.stop());',
+        // The page that this opens can stay for longer.
+        'push(GestureDetector(onTap: () => child.stop()));',
+        'fetch(() => GestureDetector(onTap: () => child.stop()));',
+      ])
+        _state('bool isDisposed = false; Future<void> run() async { $code }'),
+    ]);
+  }
+
+  Future<void> test_offers_what_a_state_uses_while_it_is_mounted() {
+    return _checkFixes(offered: true, [
+      _state('void dispose() { child.stop(); super.dispose(); }'),
+      _state('''
+  void stop() => child.stop();
+  void dispose() { stop(); super.dispose(); }'''),
+      // A member that only shares its name with that of a ViewModel.
+      _state('''
+  void onDispose() {}
+  void stop() { onDispose(); child.stop(); }'''),
+      _state('''
+  void stop() => child.stop();
+  Widget build(BuildContext context) {
+    final onLongPress = () => child.stop();
+    return GestureDetector(
+      onTap: () => child.stop(),
+      onDoubleTap: stop,
+      onLongPress: onLongPress,
+    );
+  }'''),
+      _state('', r'''
+extension on Page$ { void later() { post(() => child.stop()); } }'''),
+      _viewModel('', r'''
+class Tile$ extends StatelessWidget {
+  Tile$(this.host);
+  final Host$ host;
+  Widget build(BuildContext context) =>
+      GestureDetector(onTap: () => host.child.stop());
+}'''),
+      for (final code in const [
+        'setState(() => child.stop());',
+        'await fetch(); if (!mounted) return; child.stop();',
+        'await fetch(); if (!context.mounted) return; child.stop();',
+        'await fetch(); if (mounted) setState(() => child.stop());',
+        'await fetch(); use(mounted ? child : null);',
+        'await fetch(); if (viewModelBinding.isDisposed) return; child.stop();',
+        'fetch().then((it) { if (mounted) child.save(it); });',
+      ])
+        _state('Future<void> run() async { $code }'),
+    ]);
+  }
+
+  Future<void> test_skips_what_runs_after_a_binding_is_disposed() {
+    return _checkFixes(offered: false, [
+      for (final code in const [
+        'binding.dispose(); child.stop();',
+        'binding..dispose(); child.stop();',
+        'close(); child.stop();',
+        'await fetch(); child.stop();',
+        'post(() => child.stop());',
+      ])
+        '''
+class Host\$ {
+  final binding = ViewModelBinding();
+  late final child = [[binding.read(spec)]];
+  void close() { binding.dispose(); }
+  Future<void> run() async { $code }
+}''',
+      r'''
+class Host$ with ViewModelBinding {
+  late final child = [[read(spec)]];
+  void dispose() { super.dispose(); child.stop(); }
+}''',
+      r'''
+class Host$ with ViewModelBinding {
+  late final child = [[viewModelBinding.read(spec)]];
+  void run() { dispose(); child.stop(); }
+}''',
+      r'''
+final binding$ = ViewModelBinding();
+final child$ = [[binding$.read(spec)]];
+void run$() { binding$.dispose(); child$.stop(); }''',
+      // This binding was the only owner of the ViewModel.
+      _viewModel('', r'''
+final host$ = ViewModelSpec(builder: Host$.new);
+void run$() {
+  final binding = ViewModelBinding();
+  final host = binding.read(host$);
+  binding.dispose();
+  host.child.stop();
+}'''),
+    ]);
+  }
+
+  Future<void> test_offers_what_runs_before_a_binding_is_disposed() {
+    return _checkFixes(offered: true, [
+      r'''
+class Host$ {
+  final binding = ViewModelBinding();
+  late final child = [[binding.read(spec)]];
+  void close() { child.stop(); binding.dispose(); }
+  void run() { close(); }
+}''',
+      r'''
+class Host$ with ViewModelBinding {
+  late final child = [[read(spec)]];
+  void dispose() { child.stop(); super.dispose(); }
+}''',
+      r'''
+class Page$ extends State<StatefulWidget> {
+  final binding = ViewModelBinding();
+  late final child = [[binding.read(spec)]];
+  void dispose() { child.stop(); binding.dispose(); super.dispose(); }
+  Widget build(BuildContext context) => throw context;
+}''',
+      // Only the caller disposes this one.
+      r'''
+class Host$ {
+  Host$(this.binding);
+  final ViewModelBinding binding;
+  late final child = [[binding.read(spec)]];
+  void dispose() { child.stop(); }
+}''',
+      // Lives as long as the app.
+      r'''
+final binding$ = ViewModelBinding();
+final child$ = [[binding$.read(spec)]];
+Future<void> run$() async {
+  await fetch();
+  child$.stop();
+  post(() => child$.stop());
+}''',
+    ]);
+  }
 }
 
 @reflectiveTest

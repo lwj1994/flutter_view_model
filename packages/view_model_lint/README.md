@@ -76,7 +76,7 @@ Five diagnostics offer a quick fix from the IDE lightbulb:
 
 | Diagnostic | Fix |
 | --- | --- |
-| `view_model_cached_instance` | Turns a `final` or `late final` field, or a top-level variable, initialized by a resolution into a getter, if every access finds the same instance. Not offered for a private field that is read as a promoted type, because Dart does not promote getters. |
+| `view_model_cached_instance` | Turns a `final` or `late final` field, or a top-level variable, initialized by a resolution into a getter, if every access finds the same instance. Not offered for a private field that is read as a promoted type, because Dart does not promote getters, or where the library can use the ViewModel after the binding is disposed, for example in the `dispose()` of a ViewModel or after an `await`, because a getter would throw there. |
 | `view_model_alive_forever_key` | Adds a key named after the spec variable, such as `'auth'` for `authSpec` or `(arg) => ('userCache', arg)` for a parameterized spec, or replaces a literal `null` key. The key is unique among the specs of that type in the library. |
 | `view_model_spec_type_mismatch` | Writes the type the spec declares as the type argument of the call. Not offered where a spec is only handed on. |
 | `view_model_selector_with_watch` | Changes a direct `watch` variant passed to the watcher into its `read` counterpart. |

@@ -176,6 +176,7 @@ class _ConvertToGetter extends _ViewModelFix {
             !_isNameable(type, reportedPlace))) {
       return;
     }
+    if (_isUsedLate(variable, initializer, libraryResult)) return;
     final start =
         (declaration as AnnotatedNode).firstTokenAfterCommentAndMetadata.offset;
     // The value stays as it is, with a comment that can precede it.
