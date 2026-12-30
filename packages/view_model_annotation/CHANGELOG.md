@@ -1,3 +1,7 @@
+## 1.5.1
+
+- Align the version with `view_model` 1.5.1. The annotation API is unchanged.
+
 ## 1.5.0
 
 - Align the version with `view_model` 1.5.0. The annotation API is unchanged.

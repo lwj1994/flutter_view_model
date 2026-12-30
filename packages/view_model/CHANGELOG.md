@@ -1,3 +1,9 @@
+## 1.5.1
+
+- Recommend `view_model_lint` 1.5.1, whose `view_model_cached_instance` fix no
+  longer turns a field into a getter when the ViewModel can be used after its
+  binding is disposed. Runtime APIs and behavior are unchanged.
+
 ## 1.5.0
 
 Behavior changes to check when upgrading:

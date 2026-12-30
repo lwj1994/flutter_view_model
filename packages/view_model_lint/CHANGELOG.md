@@ -1,4 +1,4 @@
-## Unreleased
+## 1.5.1
 
 - The `view_model_cached_instance` fix, in the IDE and in the batch command, is no
   longer offered where the library can use the ViewModel after the binding is
